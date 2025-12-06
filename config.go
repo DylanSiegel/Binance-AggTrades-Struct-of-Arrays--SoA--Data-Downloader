@@ -1,10 +1,11 @@
 package main
 
-import "runtime"
+import (
+	"path/filepath"
+	"runtime"
+)
 
 // TargetSymbols: The list of coins you want to maintain.
-// The 'update' command will iterate over these, check what days
-// are missing from FallbackDt until Yesterday, and download them.
 var TargetSymbols = []string{
 	"BTCUSDT",
 	"ETHUSDT",
@@ -17,8 +18,12 @@ var TargetSymbols = []string{
 }
 
 // Config Constants
+var (
+	// BaseDir uses filepath.Join to ensure Windows/Linux compatibility
+	BaseDir = filepath.Join("data")
+)
+
 const (
-	BaseDir      = "data"        // Directory to store GNC files
 	FallbackDt   = "2020-01-01"  // Start date if no data exists
 	IdxMagic     = "QIDX"        // Index file magic header
 	IdxVersion   = 1             // Index file version
@@ -28,7 +33,6 @@ const (
 	GNCChunkSize = 65536         // Rows per compressed block
 )
 
-// MaxThreads is tuned at runtime instead of being a compile-time constant.
-// On a Ryzen 9 7900X this will default to 24, but respects any explicit
-// GOMAXPROCS or container cgroup limits.
+// MaxThreads defaults to logical CPU count (approx 24 on Ryzen 9 7900X)
+// but respects container limits via runtime.GOMAXPROCS.
 var MaxThreads = runtime.GOMAXPROCS(0)

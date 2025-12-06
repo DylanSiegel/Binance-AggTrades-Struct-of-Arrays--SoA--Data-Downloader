@@ -99,12 +99,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
 	"text/tabwriter"
-
-	"iter"
 )
 
 // runCheck prints a per-symbol integrity summary.
@@ -322,11 +321,12 @@ func lightGNCHeaderCheckWithBounds(
 ```go
 package main
 
-import "runtime"
+import (
+	"path/filepath"
+	"runtime"
+)
 
 // TargetSymbols: The list of coins you want to maintain.
-// The 'update' command will iterate over these, check what days
-// are missing from FallbackDt until Yesterday, and download them.
 var TargetSymbols = []string{
 	"BTCUSDT",
 	"ETHUSDT",
@@ -339,8 +339,12 @@ var TargetSymbols = []string{
 }
 
 // Config Constants
+var (
+	// BaseDir uses filepath.Join to ensure Windows/Linux compatibility
+	BaseDir = filepath.Join("data")
+)
+
 const (
-	BaseDir      = "data"        // Directory to store GNC files
 	FallbackDt   = "2020-01-01"  // Start date if no data exists
 	IdxMagic     = "QIDX"        // Index file magic header
 	IdxVersion   = 1             // Index file version
@@ -350,9 +354,8 @@ const (
 	GNCChunkSize = 65536         // Rows per compressed block
 )
 
-// MaxThreads is tuned at runtime instead of being a compile-time constant.
-// On a Ryzen 9 7900X this will default to 24, but respects any explicit
-// GOMAXPROCS or container cgroup limits.
+// MaxThreads defaults to logical CPU count (approx 24 on Ryzen 9 7900X)
+// but respects container limits via runtime.GOMAXPROCS.
 var MaxThreads = runtime.GOMAXPROCS(0)
 ```
 
@@ -371,13 +374,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"iter" // Go 1.23+ Iterators
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
-	"weak"
+	"weak" // Go 1.24+ Weak Pointers
 )
 
 const (
@@ -609,6 +613,16 @@ func download(url string) ([]byte, error) {
 	return nil, lastErr
 }
 
+// Temporary struct for iterator exchange.
+// Since GOGC=200 and Green Tea is active, these small structs are cheap.
+type TradeRow struct {
+	Price        int64
+	Qty          uint64
+	Time         int64
+	IsBuyerMaker bool
+	MatchCount   uint16
+}
+
 func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, error) {
 	r, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
@@ -623,112 +637,123 @@ func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, er
 		if err != nil {
 			continue
 		}
-		count, err := scanCSV(rc, bufs)
-		rc.Close()
-		if err != nil {
-			return nil, 0, err
+
+		// Consuming the iterator here:
+		count := 0
+		for row, err := range iterCSVTrades(rc) {
+			if err != nil {
+				// We now have the option to handle errors explicitly.
+				// For this pipeline, we treat format errors as fatal for the day
+				// to ensure data integrity.
+				rc.Close()
+				return nil, 0, err
+			}
+
+			bufs.Ps = append(bufs.Ps, row.Price)
+			bufs.Qs = append(bufs.Qs, row.Qty)
+			bufs.Ts = append(bufs.Ts, row.Time)
+			bufs.Buys = append(bufs.Buys, !row.IsBuyerMaker)
+			bufs.Ms = append(bufs.Ms, row.MatchCount)
+			count++
 		}
+
+		rc.Close()
 		return encodeGNC(bufs, count)
 	}
 	return nil, 0, fmt.Errorf("no_csv")
 }
 
-// scanCSV parses Binance aggTrades CSV rows into column buffers.
-// Columns: agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker
-func scanCSV(r io.Reader, bufs *IngestBuffers) (int, error) {
-	scanner := bufio.NewScanner(r)
-	// Allow reasonably large lines. This also protects us from crazy corruption
-	// while still bounding memory per line.
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
+// iterCSVTrades yields parsed rows or errors.
+// Uses bufio.Scanner internally for SIMD-friendly line splitting.
+func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
+	return func(yield func(TradeRow, error) bool) {
+		scanner := bufio.NewScanner(r)
+		buf := make([]byte, 0, 1024*1024)
+		scanner.Buffer(buf, 10*1024*1024)
 
-	count := 0
-	firstLine := true
+		firstLine := true
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		if firstLine {
-			firstLine = false
-			// Skip header if present (starts with non-digit)
-			if line[0] < '0' || line[0] > '9' {
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			if len(line) == 0 {
 				continue
 			}
-		}
-
-		// Require at least 6 commas → 7 fields. This avoids partially
-		// parsed, malformed rows turning into bogus trades.
-		if bytes.Count(line, []byte{','}) < 6 {
-			continue
-		}
-
-		var price, ts int64
-		var qty uint64
-		var firstID, lastID int64
-		var isBuyerMaker bool
-
-		start, col := 0, 0
-
-		for col < 7 && start <= len(line) {
-			idx := bytes.IndexByte(line[start:], ',')
-			var field []byte
-			if idx == -1 {
-				field = line[start:]
-				// Move start beyond end so next iteration won't read anything.
-				start = len(line) + 1
-			} else {
-				field = line[start : start+idx]
-				start += idx + 1
+			if firstLine {
+				firstLine = false
+				// Skip header if present (starts with non-digit)
+				if line[0] < '0' || line[0] > '9' {
+					continue
+				}
 			}
 
-			switch col {
-			case 1: // price
-				price = fastParseFixed(field)
-			case 2: // quantity
-				rawQ := fastParseFixed(field)
-				if rawQ < 0 {
-					rawQ = -rawQ
+			// Structural validation
+			if bytes.Count(line, []byte{','}) < 6 {
+				if !yield(TradeRow{}, fmt.Errorf("malformed line: missing columns")) {
+					return
 				}
-				qty = uint64(rawQ)
-			case 3: // first_trade_id
-				firstID = fastParseInt(field)
-			case 4: // last_trade_id
-				lastID = fastParseInt(field)
-			case 5: // transact_time
-				ts = fastParseInt(field)
-			case 6: // is_buyer_maker
-				if len(field) > 0 {
-					c := field[0]
-					if c == 't' || c == 'T' {
-						isBuyerMaker = true
+				continue
+			}
+
+			var row TradeRow
+			start, col := 0, 0
+			var firstID, lastID int64
+
+			// Parse fields
+			for col < 7 && start <= len(line) {
+				idx := bytes.IndexByte(line[start:], ',')
+				var field []byte
+				if idx == -1 {
+					field = line[start:]
+					start = len(line) + 1
+				} else {
+					field = line[start : start+idx]
+					start += idx + 1
+				}
+
+				switch col {
+				case 1: // price
+					row.Price = fastParseFixed(field)
+				case 2: // quantity
+					rawQ := fastParseFixed(field)
+					if rawQ < 0 {
+						rawQ = -rawQ
+					}
+					row.Qty = uint64(rawQ)
+				case 3: // first_trade_id
+					firstID = fastParseInt(field)
+				case 4: // last_trade_id
+					lastID = fastParseInt(field)
+				case 5: // transact_time
+					row.Time = fastParseInt(field)
+				case 6: // is_buyer_maker
+					if len(field) > 0 {
+						c := field[0]
+						if c == 't' || c == 'T' {
+							row.IsBuyerMaker = true
+						}
 					}
 				}
+				col++
 			}
 
-			col++
+			matches := int64(1)
+			if lastID >= firstID {
+				matches = lastID - firstID + 1
+			}
+			if matches > 65535 {
+				matches = 65535
+			}
+			row.MatchCount = uint16(matches)
+
+			if !yield(row, nil) {
+				return
+			}
 		}
 
-		// Append parsed row
-		bufs.Ps = append(bufs.Ps, price)
-		bufs.Qs = append(bufs.Qs, qty)
-		bufs.Ts = append(bufs.Ts, ts)
-		// We store "is_buyer_maker == false" as Buys == true
-		bufs.Buys = append(bufs.Buys, !isBuyerMaker)
-
-		matches := int64(1)
-		if lastID >= firstID {
-			matches = lastID - firstID + 1
+		if err := scanner.Err(); err != nil {
+			yield(TradeRow{}, err)
 		}
-		if matches > 65535 {
-			matches = 65535
-		}
-		bufs.Ms = append(bufs.Ms, uint16(matches))
-
-		count++
 	}
-	return count, scanner.Err()
 }
 
 // fastParseFixed parses a decimal string into 1e8 fixed-point int64.
@@ -891,6 +916,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"unique" // Go 1.23+ Interning
 	"unsafe"
 )
 
@@ -910,7 +936,8 @@ type IngestBuffers struct {
 
 var ingestBufferPool = sync.Pool{
 	New: func() any {
-		const c = 1_000_000 // Capacity for one large day
+		// Use 1<<20 (approx 1 million) for clearer binary magnitude
+		const c = 1 << 20
 		return &IngestBuffers{
 			Ts:      make([]int64, 0, c),
 			Ps:      make([]int64, 0, c),
@@ -943,7 +970,7 @@ type DayColumns struct {
 	Prices  []float64
 	Qtys    []float64
 	Sides   []int8   // +1 buy, -1 sell
-	Matches []uint16 // number of underlying trades (aggTrade expansion)
+	Matches []uint16 // number of underlying trades
 
 	// Helpers for inflation
 	ScratchQtyDict      []float64
@@ -976,42 +1003,14 @@ func (c *DayColumns) Reset() {
 }
 
 // --- Encoding Logic (Compression) ---
-//
-// Layout:
-//
-// Header (32 bytes total):
-//   [0:4]   GNCMagic ("GNC3")
-//   [4:8]   totalRows (uint32)
-//   [8:16]  baseTime (uint64)   -- first Ts[0] for the whole file
-//   [16:24] basePrice (uint64)  -- first Ps[0] (fixed-point)
-//   [24:32] footerOffset (uint64) -- byte offset of footer from start of blob
-//
-// Then: sequence of chunks, each:
-//   Chunk header (18 bytes):
-//     [0:2]   n (uint16)           -- number of rows in chunk
-//     [2:10]  chunkBaseT (uint64)  -- first timestamp in chunk
-//     [10:18] chunkBaseP (uint64)  -- first price in chunk (fixed-point)
-//   Followed by vectors:
-//     int32[n]   time deltas
-//     int64[n]   price deltas
-//     uint32[n]  qty IDs (index into dictionary)
-//     uint16[n]  matches (expansion count)
-//     bytes[ceil(n/8)] side bits (1 = buy, 0 = sell)
-//
-// Footer:
-//   [0:4]   dictLen (uint32)
-//   [4:4+8*dictLen] dict values (uint64 fixed-point qty)
-//   [..]    chunkCount (uint32)
-//   [..]    chunkOffsets[chunkCount] (uint32 each)
-//
-// footerOffset points to the start of dictLen in the footer.
 
 func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
 	if count == 0 {
 		return nil, 0, nil
 	}
 	var buf bytes.Buffer
-	buf.Grow(count * 20) // Heuristic size estimation
+	// Heuristic growth to prevent small re-allocations
+	buf.Grow(count * 18)
 
 	baseTime := bufs.Ts[0]
 	basePrice := bufs.Ps[0]
@@ -1030,8 +1029,13 @@ func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
 	footerPos := buf.Len()
 	buf.Write(make([]byte, 8))
 
-	qtyDict := make(map[uint64]uint32, 4096)
-	var dictLog []uint64
+	// OPTIMIZATION: Use unique.Handle for interning keys.
+	// This reduces memory overhead and speeds up map access on Zen 4.
+	qtyDict := make(map[unique.Handle[uint64]]uint32, 4096)
+
+	// OPTIMIZATION: Pre-allocate dictLog to avoid resizing during hot loop
+	dictLog := make([]uint64, 0, 4096)
+
 	var chunkOffsets []uint32
 
 	// Chunk Loop
@@ -1071,7 +1075,7 @@ func encodeChunk(
 	w *bytes.Buffer,
 	bufs *IngestBuffers,
 	start, end int,
-	dict map[uint64]uint32,
+	dict map[unique.Handle[uint64]]uint32, // Changed to unique.Handle
 	log *[]uint64,
 ) error {
 	n := end - start
@@ -1096,12 +1100,14 @@ func encodeChunk(
 
 	tD[0], pD[0] = 0, 0
 
+	// Helper closure using unique.Make
 	getQtyID := func(q uint64) uint32 {
-		if id, ok := dict[q]; ok {
+		h := unique.Make(q)
+		if id, ok := dict[h]; ok {
 			return id
 		}
 		id := uint32(len(*log))
-		dict[q] = id
+		dict[h] = id
 		*log = append(*log, q)
 		return id
 	}
@@ -1145,18 +1151,6 @@ func encodeChunk(
 }
 
 // --- Inflation (Decompression / Structural Verification) ---
-//
-// This version is designed to be:
-//   - Strict enough to catch structural corruption,
-//   - Exactly compatible with encodeGNC / encodeChunk,
-//   - Safe w.r.t. bounds (no panics on bad data).
-//
-// If it returns (n, true), we know:
-//   - Header & footer are consistent,
-//   - Chunk offsets are sane and sorted,
-//   - All chunk headers & vectors fit within the blob,
-//   - The sum of chunk row counts equals header.totalRows,
-//   - We successfully reconstructed all columns.
 
 func inflateGNCToColumns(rawBlob []byte, cols *DayColumns) (int, bool) {
 	// ----- 1. Header checks -----

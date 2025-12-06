@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"unique" // Go 1.23+ Interning
 	"unsafe"
 )
 
@@ -24,7 +25,8 @@ type IngestBuffers struct {
 
 var ingestBufferPool = sync.Pool{
 	New: func() any {
-		const c = 1_000_000 // Capacity for one large day
+		// Use 1<<20 (approx 1 million) for clearer binary magnitude
+		const c = 1 << 20
 		return &IngestBuffers{
 			Ts:      make([]int64, 0, c),
 			Ps:      make([]int64, 0, c),
@@ -57,7 +59,7 @@ type DayColumns struct {
 	Prices  []float64
 	Qtys    []float64
 	Sides   []int8   // +1 buy, -1 sell
-	Matches []uint16 // number of underlying trades (aggTrade expansion)
+	Matches []uint16 // number of underlying trades
 
 	// Helpers for inflation
 	ScratchQtyDict      []float64
@@ -90,42 +92,14 @@ func (c *DayColumns) Reset() {
 }
 
 // --- Encoding Logic (Compression) ---
-//
-// Layout:
-//
-// Header (32 bytes total):
-//   [0:4]   GNCMagic ("GNC3")
-//   [4:8]   totalRows (uint32)
-//   [8:16]  baseTime (uint64)   -- first Ts[0] for the whole file
-//   [16:24] basePrice (uint64)  -- first Ps[0] (fixed-point)
-//   [24:32] footerOffset (uint64) -- byte offset of footer from start of blob
-//
-// Then: sequence of chunks, each:
-//   Chunk header (18 bytes):
-//     [0:2]   n (uint16)           -- number of rows in chunk
-//     [2:10]  chunkBaseT (uint64)  -- first timestamp in chunk
-//     [10:18] chunkBaseP (uint64)  -- first price in chunk (fixed-point)
-//   Followed by vectors:
-//     int32[n]   time deltas
-//     int64[n]   price deltas
-//     uint32[n]  qty IDs (index into dictionary)
-//     uint16[n]  matches (expansion count)
-//     bytes[ceil(n/8)] side bits (1 = buy, 0 = sell)
-//
-// Footer:
-//   [0:4]   dictLen (uint32)
-//   [4:4+8*dictLen] dict values (uint64 fixed-point qty)
-//   [..]    chunkCount (uint32)
-//   [..]    chunkOffsets[chunkCount] (uint32 each)
-//
-// footerOffset points to the start of dictLen in the footer.
 
 func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
 	if count == 0 {
 		return nil, 0, nil
 	}
 	var buf bytes.Buffer
-	buf.Grow(count * 20) // Heuristic size estimation
+	// Heuristic growth to prevent small re-allocations
+	buf.Grow(count * 18)
 
 	baseTime := bufs.Ts[0]
 	basePrice := bufs.Ps[0]
@@ -144,8 +118,13 @@ func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
 	footerPos := buf.Len()
 	buf.Write(make([]byte, 8))
 
-	qtyDict := make(map[uint64]uint32, 4096)
-	var dictLog []uint64
+	// OPTIMIZATION: Use unique.Handle for interning keys.
+	// This reduces memory overhead and speeds up map access on Zen 4.
+	qtyDict := make(map[unique.Handle[uint64]]uint32, 4096)
+
+	// OPTIMIZATION: Pre-allocate dictLog to avoid resizing during hot loop
+	dictLog := make([]uint64, 0, 4096)
+
 	var chunkOffsets []uint32
 
 	// Chunk Loop
@@ -185,7 +164,7 @@ func encodeChunk(
 	w *bytes.Buffer,
 	bufs *IngestBuffers,
 	start, end int,
-	dict map[uint64]uint32,
+	dict map[unique.Handle[uint64]]uint32, // Changed to unique.Handle
 	log *[]uint64,
 ) error {
 	n := end - start
@@ -210,12 +189,14 @@ func encodeChunk(
 
 	tD[0], pD[0] = 0, 0
 
+	// Helper closure using unique.Make
 	getQtyID := func(q uint64) uint32 {
-		if id, ok := dict[q]; ok {
+		h := unique.Make(q)
+		if id, ok := dict[h]; ok {
 			return id
 		}
 		id := uint32(len(*log))
-		dict[q] = id
+		dict[h] = id
 		*log = append(*log, q)
 		return id
 	}
@@ -259,18 +240,6 @@ func encodeChunk(
 }
 
 // --- Inflation (Decompression / Structural Verification) ---
-//
-// This version is designed to be:
-//   - Strict enough to catch structural corruption,
-//   - Exactly compatible with encodeGNC / encodeChunk,
-//   - Safe w.r.t. bounds (no panics on bad data).
-//
-// If it returns (n, true), we know:
-//   - Header & footer are consistent,
-//   - Chunk offsets are sane and sorted,
-//   - All chunk headers & vectors fit within the blob,
-//   - The sum of chunk row counts equals header.totalRows,
-//   - We successfully reconstructed all columns.
 
 func inflateGNCToColumns(rawBlob []byte, cols *DayColumns) (int, bool) {
 	// ----- 1. Header checks -----

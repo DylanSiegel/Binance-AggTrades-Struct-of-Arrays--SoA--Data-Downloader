@@ -4,12 +4,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
 	"text/tabwriter"
-
-	"iter"
 )
 
 // runCheck prints a per-symbol integrity summary.

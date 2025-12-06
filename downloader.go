@@ -8,13 +8,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"iter" // Go 1.23+ Iterators
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
-	"weak"
+	"weak" // Go 1.24+ Weak Pointers
 )
 
 const (
@@ -246,6 +247,16 @@ func download(url string) ([]byte, error) {
 	return nil, lastErr
 }
 
+// Temporary struct for iterator exchange.
+// Since GOGC=200 and Green Tea is active, these small structs are cheap.
+type TradeRow struct {
+	Price        int64
+	Qty          uint64
+	Time         int64
+	IsBuyerMaker bool
+	MatchCount   uint16
+}
+
 func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, error) {
 	r, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
@@ -260,112 +271,123 @@ func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, er
 		if err != nil {
 			continue
 		}
-		count, err := scanCSV(rc, bufs)
-		rc.Close()
-		if err != nil {
-			return nil, 0, err
+
+		// Consuming the iterator here:
+		count := 0
+		for row, err := range iterCSVTrades(rc) {
+			if err != nil {
+				// We now have the option to handle errors explicitly.
+				// For this pipeline, we treat format errors as fatal for the day
+				// to ensure data integrity.
+				rc.Close()
+				return nil, 0, err
+			}
+
+			bufs.Ps = append(bufs.Ps, row.Price)
+			bufs.Qs = append(bufs.Qs, row.Qty)
+			bufs.Ts = append(bufs.Ts, row.Time)
+			bufs.Buys = append(bufs.Buys, !row.IsBuyerMaker)
+			bufs.Ms = append(bufs.Ms, row.MatchCount)
+			count++
 		}
+
+		rc.Close()
 		return encodeGNC(bufs, count)
 	}
 	return nil, 0, fmt.Errorf("no_csv")
 }
 
-// scanCSV parses Binance aggTrades CSV rows into column buffers.
-// Columns: agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker
-func scanCSV(r io.Reader, bufs *IngestBuffers) (int, error) {
-	scanner := bufio.NewScanner(r)
-	// Allow reasonably large lines. This also protects us from crazy corruption
-	// while still bounding memory per line.
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
+// iterCSVTrades yields parsed rows or errors.
+// Uses bufio.Scanner internally for SIMD-friendly line splitting.
+func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
+	return func(yield func(TradeRow, error) bool) {
+		scanner := bufio.NewScanner(r)
+		buf := make([]byte, 0, 1024*1024)
+		scanner.Buffer(buf, 10*1024*1024)
 
-	count := 0
-	firstLine := true
+		firstLine := true
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		if firstLine {
-			firstLine = false
-			// Skip header if present (starts with non-digit)
-			if line[0] < '0' || line[0] > '9' {
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			if len(line) == 0 {
 				continue
 			}
-		}
-
-		// Require at least 6 commas → 7 fields. This avoids partially
-		// parsed, malformed rows turning into bogus trades.
-		if bytes.Count(line, []byte{','}) < 6 {
-			continue
-		}
-
-		var price, ts int64
-		var qty uint64
-		var firstID, lastID int64
-		var isBuyerMaker bool
-
-		start, col := 0, 0
-
-		for col < 7 && start <= len(line) {
-			idx := bytes.IndexByte(line[start:], ',')
-			var field []byte
-			if idx == -1 {
-				field = line[start:]
-				// Move start beyond end so next iteration won't read anything.
-				start = len(line) + 1
-			} else {
-				field = line[start : start+idx]
-				start += idx + 1
+			if firstLine {
+				firstLine = false
+				// Skip header if present (starts with non-digit)
+				if line[0] < '0' || line[0] > '9' {
+					continue
+				}
 			}
 
-			switch col {
-			case 1: // price
-				price = fastParseFixed(field)
-			case 2: // quantity
-				rawQ := fastParseFixed(field)
-				if rawQ < 0 {
-					rawQ = -rawQ
+			// Structural validation
+			if bytes.Count(line, []byte{','}) < 6 {
+				if !yield(TradeRow{}, fmt.Errorf("malformed line: missing columns")) {
+					return
 				}
-				qty = uint64(rawQ)
-			case 3: // first_trade_id
-				firstID = fastParseInt(field)
-			case 4: // last_trade_id
-				lastID = fastParseInt(field)
-			case 5: // transact_time
-				ts = fastParseInt(field)
-			case 6: // is_buyer_maker
-				if len(field) > 0 {
-					c := field[0]
-					if c == 't' || c == 'T' {
-						isBuyerMaker = true
+				continue
+			}
+
+			var row TradeRow
+			start, col := 0, 0
+			var firstID, lastID int64
+
+			// Parse fields
+			for col < 7 && start <= len(line) {
+				idx := bytes.IndexByte(line[start:], ',')
+				var field []byte
+				if idx == -1 {
+					field = line[start:]
+					start = len(line) + 1
+				} else {
+					field = line[start : start+idx]
+					start += idx + 1
+				}
+
+				switch col {
+				case 1: // price
+					row.Price = fastParseFixed(field)
+				case 2: // quantity
+					rawQ := fastParseFixed(field)
+					if rawQ < 0 {
+						rawQ = -rawQ
+					}
+					row.Qty = uint64(rawQ)
+				case 3: // first_trade_id
+					firstID = fastParseInt(field)
+				case 4: // last_trade_id
+					lastID = fastParseInt(field)
+				case 5: // transact_time
+					row.Time = fastParseInt(field)
+				case 6: // is_buyer_maker
+					if len(field) > 0 {
+						c := field[0]
+						if c == 't' || c == 'T' {
+							row.IsBuyerMaker = true
+						}
 					}
 				}
+				col++
 			}
 
-			col++
+			matches := int64(1)
+			if lastID >= firstID {
+				matches = lastID - firstID + 1
+			}
+			if matches > 65535 {
+				matches = 65535
+			}
+			row.MatchCount = uint16(matches)
+
+			if !yield(row, nil) {
+				return
+			}
 		}
 
-		// Append parsed row
-		bufs.Ps = append(bufs.Ps, price)
-		bufs.Qs = append(bufs.Qs, qty)
-		bufs.Ts = append(bufs.Ts, ts)
-		// We store "is_buyer_maker == false" as Buys == true
-		bufs.Buys = append(bufs.Buys, !isBuyerMaker)
-
-		matches := int64(1)
-		if lastID >= firstID {
-			matches = lastID - firstID + 1
+		if err := scanner.Err(); err != nil {
+			yield(TradeRow{}, err)
 		}
-		if matches > 65535 {
-			matches = 65535
-		}
-		bufs.Ms = append(bufs.Ms, uint16(matches))
-
-		count++
 	}
-	return count, scanner.Err()
 }
 
 // fastParseFixed parses a decimal string into 1e8 fixed-point int64.

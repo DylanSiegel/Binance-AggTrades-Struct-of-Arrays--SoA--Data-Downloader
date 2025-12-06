@@ -1,0 +1,1443 @@
+--- File Tree Structure ---
+|-- data/
+|-- checker.go
+|-- config.go
+|-- downloader.go
+|-- gnc.go
+|-- main.go
+    |-- ASTERUSDT/
+    |-- BNBUSDT/
+    |-- BTCUSDT/
+    |-- DOGEUSDT/
+    |-- ETHUSDT/
+    |-- HYPEUSDT/
+    |-- SOLUSDT/
+    |-- XRPUSDT/
+        |-- 2025/
+            |-- [09..12]/ (4 month dirs)
+        |-- 2020/
+        |-- 2021/
+        |-- 2022/
+        |-- 2023/
+        |-- 2024/
+        |-- 2025/
+            |-- [02..12]/ (11 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+        |-- 2020/
+        |-- 2021/
+        |-- 2022/
+        |-- 2023/
+        |-- 2024/
+        |-- 2025/
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+        |-- 2020/
+        |-- 2021/
+        |-- 2022/
+        |-- 2023/
+        |-- 2024/
+        |-- 2025/
+            |-- [07..12]/ (6 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+        |-- 2020/
+        |-- 2021/
+        |-- 2022/
+        |-- 2023/
+        |-- 2024/
+        |-- 2025/
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+        |-- 2025/
+            |-- [05..12]/ (8 month dirs)
+        |-- 2020/
+        |-- 2021/
+        |-- 2022/
+        |-- 2023/
+        |-- 2024/
+        |-- 2025/
+            |-- [09..12]/ (4 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+        |-- 2020/
+        |-- 2021/
+        |-- 2022/
+        |-- 2023/
+        |-- 2024/
+        |-- 2025/
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+            |-- [01..12]/ (12 month dirs)
+
+// --- File: checker.go ---
+
+```go
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"text/tabwriter"
+
+	"iter"
+)
+
+// runCheck prints a per-symbol integrity summary.
+// This is a *fast* structural check:
+//   - validates index headers
+//   - for each blob, checks:
+//   - offset+length within data file
+//   - GNC3 magic
+//   - footerOffset within the blob and within the file
+//   - reads row-count from header and accumulates it
+//
+// It does NOT recompute SHA-256 over the entire blob (that was already
+// done at write-time in the updater).
+func runCheck() {
+	fmt.Println(">>> DATA INTEGRITY REPORT <<<")
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "SYMBOL\tFILES\tROWS\tSIZE(MB)\tSTATUS")
+	fmt.Fprintln(w, "------\t-----\t----\t--------\t------")
+
+	for _, sym := range TargetSymbols {
+		checkSymbol(sym, w)
+	}
+	_ = w.Flush()
+}
+
+// iterFiles yields all data.quantdev files under root.
+func iterFiles(root string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				// Skip unreadable subtrees.
+				return nil
+			}
+			if !d.IsDir() && d.Name() == "data.quantdev" {
+				if !yield(path) {
+					// Early stop requested.
+					return fmt.Errorf("stop")
+				}
+			}
+			return nil
+		})
+	}
+}
+
+func checkSymbol(sym string, w *tabwriter.Writer) {
+	root := filepath.Join(BaseDir, sym)
+
+	var files []string
+	for f := range iterFiles(root) {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+
+	var totalRows int64
+	var size int64
+	errors := 0
+	printed := 0
+	const maxPrint = 3
+
+	for _, fPath := range files {
+		fi, err := os.Stat(fPath)
+		if err != nil {
+			errors++
+			if printed < maxPrint {
+				fmt.Printf("  [%s] stat error for %s: %v\n", sym, fPath, err)
+				printed++
+			}
+			continue
+		}
+		dataSize := fi.Size()
+		size += dataSize
+
+		idxPath := filepath.Join(filepath.Dir(fPath), "index.quantdev")
+		rows, err := verifyFileFast(fPath, idxPath, dataSize)
+		if err != nil {
+			errors++
+			if printed < maxPrint {
+				fmt.Printf("  [%s] %s: %v\n", sym, fPath, err)
+				printed++
+			}
+		}
+		totalRows += rows
+	}
+
+	status := "OK"
+	if errors > 0 {
+		status = fmt.Sprintf("ERR: %d files", errors)
+	}
+
+	fmt.Fprintf(w, "%s\t%d\t%d\t%.2f\t%s\n",
+		sym, len(files), totalRows, float64(size)/1024/1024, status)
+}
+
+// verifyFileFast checks a single (data, index) pair and returns the number of rows
+// if the file passes index + header validation.
+//
+// It does NOT read whole blobs. For each index row it:
+//   - ensures offset+length are inside the data file
+//   - reads 32-byte GNC3 header at offset via ReadAt
+//   - checks magic and footerOffset consistency
+//   - reads row-count from header and adds it to total
+func verifyFileFast(dataPath, idxPath string, dataSize int64) (int64, error) {
+	// 1. Open & validate index header.
+	fIdx, err := os.Open(idxPath)
+	if err != nil {
+		return 0, err
+	}
+	defer fIdx.Close()
+
+	var hdr [16]byte
+	if _, err := io.ReadFull(fIdx, hdr[:]); err != nil {
+		return 0, fmt.Errorf("index header: %w", err)
+	}
+	if string(hdr[0:4]) != IdxMagic {
+		return 0, fmt.Errorf("index magic mismatch")
+	}
+	version := binary.LittleEndian.Uint32(hdr[4:8])
+	if version != IdxVersion {
+		return 0, fmt.Errorf("index version mismatch: %d", version)
+	}
+	count := binary.LittleEndian.Uint64(hdr[8:16])
+
+	// 2. Open data file once.
+	fData, err := os.Open(dataPath)
+	if err != nil {
+		return 0, err
+	}
+	defer fData.Close()
+
+	const maxInt64 = ^uint64(0) >> 1
+	var rowsInFile int64
+	var idxRow [26]byte
+	var blobHdr [32]byte
+
+	for i := uint64(0); i < count; i++ {
+		if _, err := io.ReadFull(fIdx, idxRow[:]); err != nil {
+			return rowsInFile, fmt.Errorf("index row %d: %w", i, err)
+		}
+
+		day := binary.LittleEndian.Uint16(idxRow[0:2])
+		rawOffset := binary.LittleEndian.Uint64(idxRow[2:10])
+		rawLen := binary.LittleEndian.Uint64(idxRow[10:18])
+
+		if rawLen < 32 {
+			return rowsInFile, fmt.Errorf("day %d row %d: length too small (%d)", day, i, rawLen)
+		}
+		if rawOffset > maxInt64 {
+			return rowsInFile, fmt.Errorf("day %d row %d: offset too large (%d)", day, i, rawOffset)
+		}
+
+		offset := int64(rawOffset)
+		end := offset + int64(rawLen)
+		if end < offset || end > dataSize {
+			return rowsInFile, fmt.Errorf("day %d row %d: offset+length out of range (off=%d len=%d file=%d)",
+				day, i, offset, rawLen, dataSize)
+		}
+
+		// Read only the first 32 bytes of the blob: GNC3 header.
+		if _, err := fData.ReadAt(blobHdr[:], offset); err != nil {
+			return rowsInFile, fmt.Errorf("day %d row %d: read header: %w", day, i, err)
+		}
+
+		// Validate header + footer offset.
+		rows, ok := lightGNCHeaderCheckWithBounds(blobHdr[:], rawLen, dataSize, offset)
+		if !ok {
+			return rowsInFile, fmt.Errorf("day %d row %d: corrupt_gnc_header", day, i)
+		}
+		rowsInFile += int64(rows)
+	}
+	return rowsInFile, nil
+}
+
+// lightGNCHeaderCheckWithBounds validates the coarse GNC3 header and footer offset
+// using only the 32-byte header plus blob length and file bounds:
+//
+//   - magic == "GNC3"
+//   - footerOffset >= 32 (must be after header)
+//   - footerOffset + 8 <= blobLen (enough room for dictLen+chunkCount minimum)
+//   - offset + footerOffset + 8 <= fileSize
+//
+// It returns the row count from the header if OK.
+func lightGNCHeaderCheckWithBounds(
+	hdr []byte,
+	blobLen uint64,
+	fileSize int64,
+	blobOffset int64,
+) (rows uint32, ok bool) {
+	if len(hdr) < 32 {
+		return 0, false
+	}
+	if string(hdr[0:4]) != GNCMagic {
+		return 0, false
+	}
+	rows = binary.LittleEndian.Uint32(hdr[4:8])
+
+	footerOffset := binary.LittleEndian.Uint64(hdr[24:32])
+
+	// Footer offset must be within the blob and after the 32-byte header.
+	if footerOffset < 32 || footerOffset+8 > blobLen {
+		return 0, false
+	}
+	// Also ensure footer region lies within the data file.
+	footerFilePos := blobOffset + int64(footerOffset+8)
+	if footerFilePos < blobOffset || footerFilePos > fileSize {
+		return 0, false
+	}
+	return rows, true
+}
+```
+
+// --- End File: checker.go ---
+
+// --- File: config.go ---
+
+```go
+package main
+
+import "runtime"
+
+// TargetSymbols: The list of coins you want to maintain.
+// The 'update' command will iterate over these, check what days
+// are missing from FallbackDt until Yesterday, and download them.
+var TargetSymbols = []string{
+	"BTCUSDT",
+	"ETHUSDT",
+	"SOLUSDT",
+	"BNBUSDT",
+	"XRPUSDT",
+	"DOGEUSDT",
+	"HYPEUSDT",
+	"ASTERUSDT",
+}
+
+// Config Constants
+const (
+	BaseDir      = "data"        // Directory to store GNC files
+	FallbackDt   = "2020-01-01"  // Start date if no data exists
+	IdxMagic     = "QIDX"        // Index file magic header
+	IdxVersion   = 1             // Index file version
+	GNCMagic     = "GNC3"        // Data file magic header
+	PxScale      = 100_000_000.0 // Price fixed-point scale
+	QtScale      = 100_000_000.0 // Qty fixed-point scale
+	GNCChunkSize = 65536         // Rows per compressed block
+)
+
+// MaxThreads is tuned at runtime instead of being a compile-time constant.
+// On a Ryzen 9 7900X this will default to 24, but respects any explicit
+// GOMAXPROCS or container cgroup limits.
+var MaxThreads = runtime.GOMAXPROCS(0)
+```
+
+// --- End File: config.go ---
+
+// --- File: downloader.go ---
+
+```go
+package main
+
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"weak"
+)
+
+const (
+	HostData = "data.binance.vision"
+	S3Prefix = "data/futures/um"
+	DataSet  = "aggTrades"
+)
+
+var httpClient = &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
+// Directory lock registry using weak pointers to avoid leaks.
+var dirLockRegistry = struct {
+	mu sync.Mutex
+	m  map[string]weak.Pointer[sync.Mutex]
+}{
+	m: make(map[string]weak.Pointer[sync.Mutex]),
+}
+
+func getDirLock(path string) *sync.Mutex {
+	dirLockRegistry.mu.Lock()
+	defer dirLockRegistry.mu.Unlock()
+
+	if wp, ok := dirLockRegistry.m[path]; ok {
+		if mu := wp.Value(); mu != nil {
+			return mu
+		}
+		delete(dirLockRegistry.m, path)
+	}
+
+	mu := &sync.Mutex{}
+	dirLockRegistry.m[path] = weak.Make(mu)
+	return mu
+}
+
+func runUpdater() {
+	fmt.Println(">>> UNIVERSAL DATA UPDATER <<<")
+	fmt.Printf("    Target Symbols: %d | MaxThreads: %d\n", len(TargetSymbols), MaxThreads)
+
+	for _, sym := range TargetSymbols {
+		updateSymbol(sym)
+	}
+}
+
+func updateSymbol(sym string) {
+	fmt.Printf("\n[job] Syncing %s... ", sym)
+
+	start, err := time.Parse("2006-01-02", FallbackDt)
+	if err != nil {
+		fmt.Printf("invalid FallbackDt: %v\n", err)
+		return
+	}
+	end := time.Now().UTC().AddDate(0, 0, -1) // Yesterday
+
+	// 1. Identify Missing Days
+	var missingDays []time.Time
+
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		y, m, day := d.Year(), int(d.Month()), d.Day()
+		dirPath := filepath.Join(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
+		idxPath := filepath.Join(dirPath, "index.quantdev")
+
+		// If index exists and contains this day, skip. Otherwise add to task list.
+		if !isDayIndexed(idxPath, day) {
+			missingDays = append(missingDays, d)
+		}
+	}
+
+	if len(missingDays) == 0 {
+		fmt.Println("Up to date.")
+		return
+	}
+	fmt.Printf("Downloading %d missing days.\n", len(missingDays))
+
+	// 2. Worker Pool
+	jobs := make(chan time.Time, len(missingDays))
+	results := make(chan string, len(missingDays))
+	var wg sync.WaitGroup
+
+	for i := 0; i < MaxThreads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for d := range jobs {
+				results <- processDay(sym, d)
+			}
+		}()
+	}
+
+	for _, d := range missingDays {
+		jobs <- d
+	}
+	close(jobs)
+	wg.Wait()
+	close(results)
+
+	// 3. Stats
+	stats := make(map[string]int)
+	for r := range results {
+		parts := strings.SplitN(r, " ", 2)
+		key := parts[0]
+		stats[key]++
+		if strings.HasPrefix(key, "error") {
+			fmt.Printf("      ! %s\n", r)
+		}
+	}
+	fmt.Printf("      Result: %v\n", stats)
+}
+
+func processDay(sym string, d time.Time) string {
+	y, m, day := d.Year(), int(d.Month()), d.Day()
+	dateStr := d.Format("2006-01-02")
+
+	dirPath := filepath.Join(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
+	idxPath := filepath.Join(dirPath, "index.quantdev")
+	dataPath := filepath.Join(dirPath, "data.quantdev")
+
+	// First, check index without holding the lock to avoid unnecessary contention.
+	if isDayIndexed(idxPath, day) {
+		return "skip " + dateStr
+	}
+
+	// 1. Download ZIP
+	url := fmt.Sprintf("https://%s/%s/daily/%s/%s/%s-%s-%s.zip",
+		HostData, S3Prefix, DataSet, sym, sym, DataSet, dateStr)
+
+	zipBytes, err := download(url)
+	if err != nil {
+		if err.Error() == "404" {
+			return "missing_on_exchange " + dateStr
+		}
+		return fmt.Sprintf("error_dl %s %v", dateStr, err)
+	}
+
+	// 2. Parse CSV -> GNC Blob
+	bufs := ingestBufferPool.Get().(*IngestBuffers)
+	bufs.Reset()
+	defer ingestBufferPool.Put(bufs)
+
+	gncBlob, count, err := streamZipToGNCBlob(zipBytes, bufs)
+	if err != nil {
+		return fmt.Sprintf("error_parse %s %v", dateStr, err)
+	}
+	if count == 0 {
+		return "empty " + dateStr
+	}
+
+	sum := sha256.Sum256(gncBlob)
+	cSum := binary.LittleEndian.Uint64(sum[:8])
+
+	// 3. Append to File (Thread Safe per-dir)
+	mu := getDirLock(dirPath)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Re-check index inside lock to avoid races.
+	if isDayIndexed(idxPath, day) {
+		return "skip_race " + dateStr
+	}
+
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		return "error_mkdir " + dateStr
+	}
+
+	fData, err := os.OpenFile(dataPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "error_io " + dateStr
+	}
+
+	stat, err := fData.Stat()
+	if err != nil {
+		fData.Close()
+		return "error_stat " + dateStr
+	}
+	offset := stat.Size()
+
+	if _, err := fData.Write(gncBlob); err != nil {
+		fData.Close()
+		return "error_write " + dateStr
+	}
+	if err := fData.Close(); err != nil {
+		return "error_close " + dateStr
+	}
+
+	if err := appendToIndex(idxPath, day, offset, len(gncBlob), cSum); err != nil {
+		return "error_idx " + dateStr
+	}
+
+	return "ok " + dateStr
+}
+
+func download(url string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := httpClient.Get(url)
+		if err != nil {
+			lastErr = err
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			resp.Body.Close()
+			return nil, fmt.Errorf("404")
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("status %d", resp.StatusCode)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		return data, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("download_failed")
+	}
+	return nil, lastErr
+}
+
+func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, error) {
+	r, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
+	if err != nil {
+		return nil, 0, err
+	}
+
+	for _, f := range r.File {
+		if !strings.HasSuffix(f.Name, ".csv") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		count, err := scanCSV(rc, bufs)
+		rc.Close()
+		if err != nil {
+			return nil, 0, err
+		}
+		return encodeGNC(bufs, count)
+	}
+	return nil, 0, fmt.Errorf("no_csv")
+}
+
+// scanCSV parses Binance aggTrades CSV rows into column buffers.
+// Columns: agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker
+func scanCSV(r io.Reader, bufs *IngestBuffers) (int, error) {
+	scanner := bufio.NewScanner(r)
+	// Allow reasonably large lines. This also protects us from crazy corruption
+	// while still bounding memory per line.
+	buf := make([]byte, 0, 1024*1024)
+	scanner.Buffer(buf, 10*1024*1024)
+
+	count := 0
+	firstLine := true
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		if firstLine {
+			firstLine = false
+			// Skip header if present (starts with non-digit)
+			if line[0] < '0' || line[0] > '9' {
+				continue
+			}
+		}
+
+		// Require at least 6 commas → 7 fields. This avoids partially
+		// parsed, malformed rows turning into bogus trades.
+		if bytes.Count(line, []byte{','}) < 6 {
+			continue
+		}
+
+		var price, ts int64
+		var qty uint64
+		var firstID, lastID int64
+		var isBuyerMaker bool
+
+		start, col := 0, 0
+
+		for col < 7 && start <= len(line) {
+			idx := bytes.IndexByte(line[start:], ',')
+			var field []byte
+			if idx == -1 {
+				field = line[start:]
+				// Move start beyond end so next iteration won't read anything.
+				start = len(line) + 1
+			} else {
+				field = line[start : start+idx]
+				start += idx + 1
+			}
+
+			switch col {
+			case 1: // price
+				price = fastParseFixed(field)
+			case 2: // quantity
+				rawQ := fastParseFixed(field)
+				if rawQ < 0 {
+					rawQ = -rawQ
+				}
+				qty = uint64(rawQ)
+			case 3: // first_trade_id
+				firstID = fastParseInt(field)
+			case 4: // last_trade_id
+				lastID = fastParseInt(field)
+			case 5: // transact_time
+				ts = fastParseInt(field)
+			case 6: // is_buyer_maker
+				if len(field) > 0 {
+					c := field[0]
+					if c == 't' || c == 'T' {
+						isBuyerMaker = true
+					}
+				}
+			}
+
+			col++
+		}
+
+		// Append parsed row
+		bufs.Ps = append(bufs.Ps, price)
+		bufs.Qs = append(bufs.Qs, qty)
+		bufs.Ts = append(bufs.Ts, ts)
+		// We store "is_buyer_maker == false" as Buys == true
+		bufs.Buys = append(bufs.Buys, !isBuyerMaker)
+
+		matches := int64(1)
+		if lastID >= firstID {
+			matches = lastID - firstID + 1
+		}
+		if matches > 65535 {
+			matches = 65535
+		}
+		bufs.Ms = append(bufs.Ms, uint16(matches))
+
+		count++
+	}
+	return count, scanner.Err()
+}
+
+// fastParseFixed parses a decimal string into 1e8 fixed-point int64.
+// It truncates beyond 8 decimal places and supports an optional leading '-'.
+func fastParseFixed(b []byte) int64 {
+	var num int64
+	var dec int
+	var seenDot bool
+	var neg bool
+
+	for i, c := range b {
+		if i == 0 && c == '-' {
+			neg = true
+			continue
+		}
+		if c == '.' {
+			if !seenDot {
+				seenDot = true
+			}
+			continue
+		}
+		if c < '0' || c > '9' {
+			continue
+		}
+		if !seenDot || dec < 8 {
+			num = num*10 + int64(c-'0')
+			if seenDot {
+				dec++
+			}
+		}
+	}
+	for dec < 8 {
+		num *= 10
+		dec++
+	}
+	if neg {
+		num = -num
+	}
+	return num
+}
+
+func fastParseInt(b []byte) int64 {
+	var n int64
+	var neg bool
+	for i, c := range b {
+		if i == 0 && c == '-' {
+			neg = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			continue
+		}
+		n = n*10 + int64(c-'0')
+	}
+	if neg {
+		n = -n
+	}
+	return n
+}
+
+// --- Index Management ---
+
+func isDayIndexed(idxPath string, day int) bool {
+	f, err := os.Open(idxPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return checkIndex(f, day)
+}
+
+func checkIndex(f *os.File, day int) bool {
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	if string(hdr[0:4]) != IdxMagic {
+		return false
+	}
+	version := binary.LittleEndian.Uint32(hdr[4:8])
+	if version != IdxVersion {
+		return false
+	}
+
+	count := binary.LittleEndian.Uint64(hdr[8:16])
+	var row [26]byte
+	for i := uint64(0); i < count; i++ {
+		if _, err := io.ReadFull(f, row[:]); err != nil {
+			return false
+		}
+		if int(binary.LittleEndian.Uint16(row[0:2])) == day {
+			return true
+		}
+	}
+	return false
+}
+
+func appendToIndex(idxPath string, day int, offset int64, length int, csum uint64) error {
+	f, err := os.OpenFile(idxPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	if stat.Size() == 0 {
+		var hdr [16]byte
+		copy(hdr[0:], IdxMagic)
+		binary.LittleEndian.PutUint32(hdr[4:], IdxVersion)
+		// count starts at 0, hdr[8:16] already zeroed
+		if _, err := f.Write(hdr[:]); err != nil {
+			return err
+		}
+	}
+
+	// Read current count
+	if _, err := f.Seek(8, io.SeekStart); err != nil {
+		return err
+	}
+	var count uint64
+	if err := binary.Read(f, binary.LittleEndian, &count); err != nil {
+		return err
+	}
+
+	// Append row
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+
+	var row [26]byte
+	binary.LittleEndian.PutUint16(row[0:], uint16(day))
+	binary.LittleEndian.PutUint64(row[2:], uint64(offset))
+	binary.LittleEndian.PutUint64(row[10:], uint64(length))
+	binary.LittleEndian.PutUint64(row[18:], csum)
+	if _, err := f.Write(row[:]); err != nil {
+		return err
+	}
+
+	// Update count
+	if _, err := f.Seek(8, io.SeekStart); err != nil {
+		return err
+	}
+	return binary.Write(f, binary.LittleEndian, count+1)
+}
+```
+
+// --- End File: downloader.go ---
+
+// --- File: gnc.go ---
+
+```go
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"sync"
+	"unsafe"
+)
+
+// --- Memory Pools (Zero-Allocation Hot Path) ---
+
+type IngestBuffers struct {
+	Ts, Ps []int64
+	Qs     []uint64
+	Ms     []uint16
+	Buys   []bool
+	// Scratch buffers for delta compression
+	TDeltas  []int32
+	PDeltas  []int64
+	QIDs     []uint32
+	SideBits []byte
+}
+
+var ingestBufferPool = sync.Pool{
+	New: func() any {
+		const c = 1_000_000 // Capacity for one large day
+		return &IngestBuffers{
+			Ts:      make([]int64, 0, c),
+			Ps:      make([]int64, 0, c),
+			Qs:      make([]uint64, 0, c),
+			Ms:      make([]uint16, 0, c),
+			Buys:    make([]bool, 0, c),
+			TDeltas: make([]int32, GNCChunkSize),
+			PDeltas: make([]int64, GNCChunkSize),
+			QIDs:    make([]uint32, GNCChunkSize),
+			SideBits: make([]byte,
+				(GNCChunkSize+7)/8),
+		}
+	},
+}
+
+func (b *IngestBuffers) Reset() {
+	b.Ts = b.Ts[:0]
+	b.Ps = b.Ps[:0]
+	b.Qs = b.Qs[:0]
+	b.Ms = b.Ms[:0]
+	b.Buys = b.Buys[:0]
+	// Scratch arrays are reused as-is; they are always fully overwritten.
+}
+
+// DayColumns is the SoA representation of a single day's trades.
+type DayColumns struct {
+	Count int
+
+	Times   []int64
+	Prices  []float64
+	Qtys    []float64
+	Sides   []int8   // +1 buy, -1 sell
+	Matches []uint16 // number of underlying trades (aggTrade expansion)
+
+	// Helpers for inflation
+	ScratchQtyDict      []float64
+	ScratchChunkOffsets []uint32
+}
+
+var DayColumnPool = sync.Pool{
+	New: func() any {
+		return &DayColumns{
+			Times:               make([]int64, 0, 1_500_000),
+			Prices:              make([]float64, 0, 1_500_000),
+			Qtys:                make([]float64, 0, 1_500_000),
+			Sides:               make([]int8, 0, 1_500_000),
+			Matches:             make([]uint16, 0, 1_500_000),
+			ScratchQtyDict:      make([]float64, 0, 4096),
+			ScratchChunkOffsets: make([]uint32, 0, 128),
+		}
+	},
+}
+
+func (c *DayColumns) Reset() {
+	c.Count = 0
+	c.Times = c.Times[:0]
+	c.Prices = c.Prices[:0]
+	c.Qtys = c.Qtys[:0]
+	c.Sides = c.Sides[:0]
+	c.Matches = c.Matches[:0]
+	c.ScratchQtyDict = c.ScratchQtyDict[:0]
+	c.ScratchChunkOffsets = c.ScratchChunkOffsets[:0]
+}
+
+// --- Encoding Logic (Compression) ---
+//
+// Layout:
+//
+// Header (32 bytes total):
+//   [0:4]   GNCMagic ("GNC3")
+//   [4:8]   totalRows (uint32)
+//   [8:16]  baseTime (uint64)   -- first Ts[0] for the whole file
+//   [16:24] basePrice (uint64)  -- first Ps[0] (fixed-point)
+//   [24:32] footerOffset (uint64) -- byte offset of footer from start of blob
+//
+// Then: sequence of chunks, each:
+//   Chunk header (18 bytes):
+//     [0:2]   n (uint16)           -- number of rows in chunk
+//     [2:10]  chunkBaseT (uint64)  -- first timestamp in chunk
+//     [10:18] chunkBaseP (uint64)  -- first price in chunk (fixed-point)
+//   Followed by vectors:
+//     int32[n]   time deltas
+//     int64[n]   price deltas
+//     uint32[n]  qty IDs (index into dictionary)
+//     uint16[n]  matches (expansion count)
+//     bytes[ceil(n/8)] side bits (1 = buy, 0 = sell)
+//
+// Footer:
+//   [0:4]   dictLen (uint32)
+//   [4:4+8*dictLen] dict values (uint64 fixed-point qty)
+//   [..]    chunkCount (uint32)
+//   [..]    chunkOffsets[chunkCount] (uint32 each)
+//
+// footerOffset points to the start of dictLen in the footer.
+
+func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
+	if count == 0 {
+		return nil, 0, nil
+	}
+	var buf bytes.Buffer
+	buf.Grow(count * 20) // Heuristic size estimation
+
+	baseTime := bufs.Ts[0]
+	basePrice := bufs.Ps[0]
+
+	// File Header
+	buf.WriteString(GNCMagic)
+	var scratch [8]byte
+	binary.LittleEndian.PutUint32(scratch[:4], uint32(count))
+	buf.Write(scratch[:4])
+	binary.LittleEndian.PutUint64(scratch[:], uint64(baseTime))
+	buf.Write(scratch[:])
+	binary.LittleEndian.PutUint64(scratch[:], uint64(basePrice))
+	buf.Write(scratch[:])
+
+	// Placeholder for Footer Offset
+	footerPos := buf.Len()
+	buf.Write(make([]byte, 8))
+
+	qtyDict := make(map[uint64]uint32, 4096)
+	var dictLog []uint64
+	var chunkOffsets []uint32
+
+	// Chunk Loop
+	for i := 0; i < count; i += GNCChunkSize {
+		end := i + GNCChunkSize
+		if end > count {
+			end = count
+		}
+		chunkOffsets = append(chunkOffsets, uint32(buf.Len()))
+		if err := encodeChunk(&buf, bufs, i, end, qtyDict, &dictLog); err != nil {
+			return nil, 0, err
+		}
+	}
+
+	// Footer (Dictionary + Offsets)
+	footerStart := buf.Len()
+	binary.LittleEndian.PutUint32(scratch[:4], uint32(len(dictLog)))
+	buf.Write(scratch[:4])
+	for _, q := range dictLog {
+		binary.LittleEndian.PutUint64(scratch[:], q)
+		buf.Write(scratch[:])
+	}
+	binary.LittleEndian.PutUint32(scratch[:4], uint32(len(chunkOffsets)))
+	buf.Write(scratch[:4])
+	for _, off := range chunkOffsets {
+		binary.LittleEndian.PutUint32(scratch[:4], off)
+		buf.Write(scratch[:4])
+	}
+
+	// Update Footer Offset
+	final := buf.Bytes()
+	binary.LittleEndian.PutUint64(final[footerPos:], uint64(footerStart))
+	return final, uint64(count), nil
+}
+
+func encodeChunk(
+	w *bytes.Buffer,
+	bufs *IngestBuffers,
+	start, end int,
+	dict map[uint64]uint32,
+	log *[]uint64,
+) error {
+	n := end - start
+	ts := bufs.Ts[start:end]
+	ps := bufs.Ps[start:end]
+	qs := bufs.Qs[start:end]
+	ms := bufs.Ms[start:end]
+	buys := bufs.Buys[start:end]
+
+	tD := bufs.TDeltas[:n]
+	pD := bufs.PDeltas[:n]
+	qIDs := bufs.QIDs[:n]
+	sBits := bufs.SideBits[:(n+7)/8]
+
+	for k := range sBits {
+		sBits[k] = 0
+	}
+
+	chunkBaseT := ts[0]
+	chunkBaseP := ps[0]
+	var lastT, lastP int64 = chunkBaseT, chunkBaseP
+
+	tD[0], pD[0] = 0, 0
+
+	getQtyID := func(q uint64) uint32 {
+		if id, ok := dict[q]; ok {
+			return id
+		}
+		id := uint32(len(*log))
+		dict[q] = id
+		*log = append(*log, q)
+		return id
+	}
+
+	qIDs[0] = getQtyID(qs[0])
+	if buys[0] {
+		sBits[0] |= 1
+	}
+
+	for i := 1; i < n; i++ {
+		dt := ts[i] - lastT
+		dp := ps[i] - lastP
+		if dt > 2147483647 || dt < -2147483648 {
+			return fmt.Errorf("time delta overflow")
+		}
+		tD[i] = int32(dt)
+		lastT = ts[i]
+		pD[i] = dp
+		lastP = ps[i]
+		qIDs[i] = getQtyID(qs[i])
+		if buys[i] {
+			sBits[i/8] |= (1 << (i % 8))
+		}
+	}
+
+	// Chunk Header
+	var chHead [18]byte
+	binary.LittleEndian.PutUint16(chHead[0:], uint16(n))
+	binary.LittleEndian.PutUint64(chHead[2:], uint64(chunkBaseT))
+	binary.LittleEndian.PutUint64(chHead[10:], uint64(chunkBaseP))
+	w.Write(chHead[:])
+
+	// Write Compressed Vectors
+	w.Write(unsafeBytes(tD))
+	w.Write(unsafeBytes(pD))
+	w.Write(unsafeBytes(qIDs))
+	w.Write(unsafeBytes(ms))
+	w.Write(sBits)
+
+	return nil
+}
+
+// --- Inflation (Decompression / Structural Verification) ---
+//
+// This version is designed to be:
+//   - Strict enough to catch structural corruption,
+//   - Exactly compatible with encodeGNC / encodeChunk,
+//   - Safe w.r.t. bounds (no panics on bad data).
+//
+// If it returns (n, true), we know:
+//   - Header & footer are consistent,
+//   - Chunk offsets are sane and sorted,
+//   - All chunk headers & vectors fit within the blob,
+//   - The sum of chunk row counts equals header.totalRows,
+//   - We successfully reconstructed all columns.
+
+func inflateGNCToColumns(rawBlob []byte, cols *DayColumns) (int, bool) {
+	// ----- 1. Header checks -----
+	if len(rawBlob) < 32 {
+		return 0, false
+	}
+	if string(rawBlob[0:4]) != GNCMagic {
+		return 0, false
+	}
+
+	totalRows := int(binary.LittleEndian.Uint32(rawBlob[4:8]))
+	if totalRows < 0 {
+		return 0, false
+	}
+
+	footerOffset := binary.LittleEndian.Uint64(rawBlob[24:32])
+	if footerOffset < 32 || footerOffset > uint64(len(rawBlob)) {
+		return 0, false
+	}
+
+	footer := rawBlob[footerOffset:]
+	if len(footer) < 8 {
+		// Need at least dictLen (4) + chunkCount (4)
+		return 0, false
+	}
+
+	// ----- 2. Dictionary & chunk offsets -----
+	dictLen := binary.LittleEndian.Uint32(footer[0:4])
+	pos := uint64(4)
+
+	// Check dictionary region
+	dictBytes := uint64(dictLen) * 8
+	if pos+dictBytes+4 > uint64(len(footer)) {
+		// +4 for chunkCount
+		return 0, false
+	}
+
+	// Ensure ScratchQtyDict capacity
+	if cap(cols.ScratchQtyDict) < int(dictLen) {
+		cols.ScratchQtyDict = make([]float64, 0, int(dictLen))
+	}
+	qtyDict := cols.ScratchQtyDict[:dictLen]
+
+	// Parse dictionary
+	for i := uint32(0); i < dictLen; i++ {
+		start := pos + uint64(i)*8
+		qRaw := binary.LittleEndian.Uint64(footer[start : start+8])
+		qtyDict[i] = float64(qRaw) / QtScale
+	}
+	pos += dictBytes
+
+	// chunkCount
+	if pos+4 > uint64(len(footer)) {
+		return 0, false
+	}
+	chunkCount := binary.LittleEndian.Uint32(footer[pos : pos+4])
+	pos += 4
+
+	// chunkOffsets array
+	offsetBytes := uint64(chunkCount) * 4
+	if pos+offsetBytes > uint64(len(footer)) {
+		return 0, false
+	}
+
+	if cap(cols.ScratchChunkOffsets) < int(chunkCount) {
+		cols.ScratchChunkOffsets = make([]uint32, 0, int(chunkCount))
+	}
+	chunkOffsets := cols.ScratchChunkOffsets[:chunkCount]
+
+	for i := uint32(0); i < chunkCount; i++ {
+		start := pos + uint64(i)*4
+		off := binary.LittleEndian.Uint32(footer[start : start+4])
+		chunkOffsets[i] = off
+	}
+
+	if chunkCount == 0 {
+		if totalRows != 0 {
+			return 0, false
+		}
+		cols.Reset()
+		return 0, true
+	}
+
+	// ----- 3. Validate chunk offsets & compute total rows from chunks -----
+	var rowsSeen int
+	prevOff := uint32(0)
+	for i := uint32(0); i < chunkCount; i++ {
+		off := chunkOffsets[i]
+
+		// Must be within [32, footerOffset)
+		if off < 32 || uint64(off) >= footerOffset {
+			return 0, false
+		}
+		if i > 0 && off <= prevOff {
+			// Must be strictly increasing
+			return 0, false
+		}
+		prevOff = off
+
+		// Each chunk must have at least 2 bytes for n
+		if uint64(off)+2 > footerOffset {
+			return 0, false
+		}
+		n := int(binary.LittleEndian.Uint16(rawBlob[off : off+2]))
+		if n <= 0 {
+			return 0, false
+		}
+		rowsSeen += n
+		if rowsSeen > totalRows {
+			return 0, false
+		}
+	}
+
+	if rowsSeen != totalRows {
+		return 0, false
+	}
+
+	// ----- 4. Allocate DayColumns capacity -----
+	if cap(cols.Times) < totalRows {
+		cols.Times = make([]int64, totalRows)
+		cols.Prices = make([]float64, totalRows)
+		cols.Qtys = make([]float64, totalRows)
+		cols.Sides = make([]int8, totalRows)
+		cols.Matches = make([]uint16, totalRows)
+	}
+	cols.Times = cols.Times[:totalRows]
+	cols.Prices = cols.Prices[:totalRows]
+	cols.Qtys = cols.Qtys[:totalRows]
+	cols.Sides = cols.Sides[:totalRows]
+	cols.Matches = cols.Matches[:totalRows]
+
+	// ----- 5. Decode each chunk with strict bounds -----
+	const chunkHeaderSize = 18
+	writePtr := 0
+
+	for i := int(uint32(0)); i < int(chunkCount); i++ {
+		startOff := int(chunkOffsets[i])
+		endOff := int(footerOffset)
+		if i+1 < int(chunkCount) {
+			next := int(chunkOffsets[i+1])
+			if next <= startOff {
+				return 0, false
+			}
+			if next < endOff {
+				endOff = next
+			}
+		}
+		if startOff < 0 || endOff > len(rawBlob) || startOff+chunkHeaderSize > endOff {
+			return 0, false
+		}
+
+		chunk := rawBlob[startOff:endOff]
+		n := int(binary.LittleEndian.Uint16(chunk[0:2]))
+		if n <= 0 {
+			return 0, false
+		}
+
+		// Base values
+		lastT := int64(binary.LittleEndian.Uint64(chunk[2:10]))
+		lastP := int64(binary.LittleEndian.Uint64(chunk[10:18]))
+
+		// Vector offsets (relative to chunk start)
+		pTime := chunkHeaderSize
+		pPrice := pTime + n*4
+		pQty := pPrice + n*8
+		pMatches := pQty + n*4
+		pSide := pMatches + n*2
+		sideBytesLen := (n + 7) / 8
+
+		needLen := pSide + sideBytesLen
+		if needLen > len(chunk) {
+			return 0, false
+		}
+
+		// Zero-copy views into the chunk
+		tDeltas := unsafe.Slice((*int32)(unsafe.Pointer(&chunk[pTime])), n)
+		pDeltas := unsafe.Slice((*int64)(unsafe.Pointer(&chunk[pPrice])), n)
+		qIDs := unsafe.Slice((*uint32)(unsafe.Pointer(&chunk[pQty])), n)
+		ms := unsafe.Slice((*uint16)(unsafe.Pointer(&chunk[pMatches])), n)
+		sideBytes := chunk[pSide : pSide+sideBytesLen]
+
+		// Decode rows
+		for j := 0; j < n; j++ {
+			lastT += int64(tDeltas[j])
+			lastP += pDeltas[j]
+
+			idx := writePtr + j
+			cols.Times[idx] = lastT
+			cols.Prices[idx] = float64(lastP) / PxScale
+
+			qID := qIDs[j]
+			if int(qID) < len(qtyDict) {
+				cols.Qtys[idx] = qtyDict[qID]
+			} else {
+				cols.Qtys[idx] = 0
+			}
+
+			bit := (sideBytes[j/8] >> (j % 8)) & 1
+			if bit == 1 {
+				cols.Sides[idx] = +1
+			} else {
+				cols.Sides[idx] = -1
+			}
+
+			cols.Matches[idx] = ms[j]
+		}
+
+		writePtr += n
+	}
+
+	if writePtr != totalRows {
+		return 0, false
+	}
+
+	cols.Count = totalRows
+	return totalRows, true
+}
+
+// --- Helpers ---
+
+func unsafeBytes[T any](s []T) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(
+		(*byte)(unsafe.Pointer(unsafe.SliceData(s))),
+		len(s)*int(unsafe.Sizeof(*new(T))),
+	)
+}
+```
+
+// --- End File: gnc.go ---
+
+// --- File: main.go ---
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printHelp()
+		os.Exit(1)
+	}
+
+	cmd := os.Args[1]
+	start := time.Now()
+
+	switch cmd {
+	case "update":
+		runUpdater()
+	case "check":
+		runCheck()
+	default:
+		fmt.Printf("Unknown command: %s\n", cmd)
+		printHelp()
+		os.Exit(1)
+	}
+
+	fmt.Printf("\n[sys] Finished in %s | Mem: %s\n", time.Since(start), getMemUsage())
+}
+
+func printHelp() {
+	fmt.Println("GNC Data Manager")
+	fmt.Println("Usage:")
+	fmt.Println("  go run . update   -> Download missing days for coins in config.go")
+	fmt.Println("  go run . check    -> Verify integrity and check for gaps")
+}
+
+func getMemUsage() string {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return fmt.Sprintf("%d MB", m.Alloc/1024/1024)
+}
+```
+
+// --- End File: main.go ---
+

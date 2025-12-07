@@ -21,20 +21,24 @@ func main() {
 		runUpdater()
 	case "check":
 		runCheck()
+	case "help", "-h", "--help":
+		printHelp()
 	default:
 		fmt.Printf("Unknown command: %s\n", cmd)
 		printHelp()
 		os.Exit(1)
 	}
 
-	fmt.Printf("\n[sys] Finished in %s | Mem: %s\n", time.Since(start), getMemUsage())
+	fmt.Printf("\n[sys] Finished in %s | Mem: %s | GOMAXPROCS=%d\n",
+		time.Since(start), getMemUsage(), runtime.GOMAXPROCS(0))
 }
 
 func printHelp() {
-	fmt.Println("GNC Data Manager")
+	fmt.Println("AggTrade Data Manager (TBV1 SoA, uncompressed, zero-copy ready)")
 	fmt.Println("Usage:")
 	fmt.Println("  go run . update   -> Download missing days for coins in config.go")
-	fmt.Println("  go run . check    -> Verify integrity and check for gaps")
+	fmt.Println("  go run . check    -> Verify integrity and check for gaps / overlaps")
+	fmt.Println("  go run . help     -> Show this help message")
 }
 
 func getMemUsage() string {

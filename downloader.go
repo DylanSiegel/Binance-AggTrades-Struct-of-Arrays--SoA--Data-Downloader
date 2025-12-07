@@ -6,16 +6,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"iter" // Go 1.23+ Iterators
+	"iter"
 	"net/http"
 	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
-	"weak" // Go 1.24+ Weak Pointers
 )
 
 const (
@@ -24,144 +24,313 @@ const (
 	DataSet  = "aggTrades"
 )
 
+// Sentinel error for 404-not-found from Binance.
+var errNotFound = errors.New("not_found")
+
+// httpClient is tuned for many concurrent downloads.
 var httpClient = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout: 120 * time.Second,
 	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 100,
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 256,
 		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  true,
 	},
 }
 
-// Directory lock registry using weak pointers to avoid leaks.
-var dirLockRegistry = struct {
-	mu sync.Mutex
-	m  map[string]weak.Pointer[sync.Mutex]
-}{
-	m: make(map[string]weak.Pointer[sync.Mutex]),
+type dayJob struct {
+	Symbol SymbolID
+	Day    time.Time
 }
 
-func getDirLock(path string) *sync.Mutex {
-	dirLockRegistry.mu.Lock()
-	defer dirLockRegistry.mu.Unlock()
+// ingestSem limits concurrent heavy "ZIP decode + CSV parse + SoA encoding" work.
+var ingestSem chan struct{}
 
-	if wp, ok := dirLockRegistry.m[path]; ok {
-		if mu := wp.Value(); mu != nil {
-			return mu
-		}
-		delete(dirLockRegistry.m, path)
+func init() {
+	n := MaxThreads / 2
+	if n < 2 {
+		n = 2
 	}
-
-	mu := &sync.Mutex{}
-	dirLockRegistry.m[path] = weak.Make(mu)
-	return mu
+	if n > 16 {
+		n = 16
+	}
+	ingestSem = make(chan struct{}, n)
 }
 
+// runUpdater: builds a global work queue and processes it with a worker pool.
 func runUpdater() {
-	fmt.Println(">>> UNIVERSAL DATA UPDATER <<<")
+	fmt.Println(">>> UNIVERSAL DATA UPDATER (TBV1, SoA, uncompressed) <<<")
 	fmt.Printf("    Target Symbols: %d | MaxThreads: %d\n", len(TargetSymbols), MaxThreads)
 
+	var jobs []dayJob
+	totalPerSymbol := make(map[string]int)
+
 	for _, sym := range TargetSymbols {
-		updateSymbol(sym)
-	}
-}
+		missing := computeMissingDays(sym)
+		name := SymbolName(sym)
 
-func updateSymbol(sym string) {
-	fmt.Printf("\n[job] Syncing %s... ", sym)
+		if len(missing) == 0 {
+			fmt.Printf("\n[job] %s: Up to date.\n", name)
+			continue
+		}
 
-	start, err := time.Parse("2006-01-02", FallbackDt)
-	if err != nil {
-		fmt.Printf("invalid FallbackDt: %v\n", err)
-		return
-	}
-	end := time.Now().UTC().AddDate(0, 0, -1) // Yesterday
+		first := missing[0].Format("2006-01-02")
+		last := missing[len(missing)-1].Format("2006-01-02")
+		fmt.Printf("\n[job] %s: Queued %d missing days (%s .. %s)\n",
+			name, len(missing), first, last)
 
-	// 1. Identify Missing Days
-	var missingDays []time.Time
-
-	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
-		y, m, day := d.Year(), int(d.Month()), d.Day()
-		dirPath := filepath.Join(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
-		idxPath := filepath.Join(dirPath, "index.quantdev")
-
-		// If index exists and contains this day, skip. Otherwise add to task list.
-		if !isDayIndexed(idxPath, day) {
-			missingDays = append(missingDays, d)
+		totalPerSymbol[name] = len(missing)
+		for _, d := range missing {
+			jobs = append(jobs, dayJob{Symbol: sym, Day: d})
 		}
 	}
 
-	if len(missingDays) == 0 {
-		fmt.Println("Up to date.")
+	if len(jobs) == 0 {
+		fmt.Println("\nAll symbols up to date.")
 		return
 	}
-	fmt.Printf("Downloading %d missing days.\n", len(missingDays))
 
-	// 2. Worker Pool
-	jobs := make(chan time.Time, len(missingDays))
-	results := make(chan string, len(missingDays))
+	workers := MaxThreads * 2
+	if workers < 4 {
+		workers = 4
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	if workers > 64 {
+		workers = 64
+	}
+
+	jobCh := make(chan dayJob, workers)
+	resultCh := make(chan string, len(jobs))
+
 	var wg sync.WaitGroup
-
-	for i := 0; i < MaxThreads; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for d := range jobs {
-				results <- processDay(sym, d)
+			for j := range jobCh {
+				res := processDay(j.Symbol, j.Day)
+				resultCh <- fmt.Sprintf("%s %s", SymbolName(j.Symbol), res)
 			}
 		}()
 	}
 
-	for _, d := range missingDays {
-		jobs <- d
-	}
-	close(jobs)
-	wg.Wait()
-	close(results)
+	go func() {
+		for _, j := range jobs {
+			jobCh <- j
+		}
+		close(jobCh)
+	}()
 
-	// 3. Stats
-	stats := make(map[string]int)
-	for r := range results {
-		parts := strings.SplitN(r, " ", 2)
-		key := parts[0]
-		stats[key]++
-		if strings.HasPrefix(key, "error") {
+	go func() {
+		wg.Wait()
+		close(resultCh)
+	}()
+
+	statsPerSymbol := make(map[string]map[string]int)
+	donePerSymbol := make(map[string]int)
+
+	totalJobs := len(jobs)
+	processed := 0
+
+	for r := range resultCh {
+		processed++
+
+		parts := strings.SplitN(r, " ", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		sym := parts[0]
+		status := parts[1]
+
+		if _, ok := statsPerSymbol[sym]; !ok {
+			statsPerSymbol[sym] = make(map[string]int)
+		}
+		statsPerSymbol[sym][status]++
+		donePerSymbol[sym]++
+
+		if strings.HasPrefix(status, "error") {
 			fmt.Printf("      ! %s\n", r)
 		}
+
+		if mod := donePerSymbol[sym] % 50; mod == 0 || donePerSymbol[sym] == totalPerSymbol[sym] {
+			fmt.Printf("  [%s] %4d/%4d days done (last=%s)\n",
+				sym, donePerSymbol[sym], totalPerSymbol[sym], status)
+		}
+		if mod := processed % 100; mod == 0 || processed == totalJobs {
+			fmt.Printf("  [all] %d/%d days processed\n", processed, totalJobs)
+		}
 	}
-	fmt.Printf("      Result: %v\n", stats)
+
+	fmt.Println("\nSummary:")
+	for _, sym := range TargetSymbols {
+		name := SymbolName(sym)
+		if stats, ok := statsPerSymbol[name]; ok {
+			fmt.Printf("  [%s] %v\n", name, stats)
+		}
+	}
 }
 
-func processDay(sym string, d time.Time) string {
+// computeMissingDays finds all days from last indexed date (or fallback) to yesterday
+// that do not yet exist in the index for the given symbol.
+func computeMissingDays(sym SymbolID) []time.Time {
+	name := SymbolName(sym)
+
+	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if last, ok := latestIndexedDate(sym); ok {
+		start = last.AddDate(0, 0, 1)
+	}
+	fallbackStart, err := time.Parse("2006-01-02", FallbackDt)
+	if err == nil && start.Before(fallbackStart) {
+		start = fallbackStart
+	}
+	end := time.Now().UTC().AddDate(0, 0, -1)
+
+	if start.After(end) {
+		return nil
+	}
+
+	days := int(end.Sub(start)/(24*time.Hour)) + 1
+	if days < 0 {
+		days = 0
+	}
+	missingDays := make([]time.Time, 0, days)
+
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		y, m, day := d.Year(), int(d.Month()), d.Day()
+		dirPath := CanonicalPath(BaseDir, name, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
+		idxPath := CanonicalPath(dirPath, "index.quantdev")
+
+		if !isDayIndexed(idxPath, day) {
+			missingDays = append(missingDays, d)
+		}
+	}
+	return missingDays
+}
+
+// latestIndexedDate finds the latest (year, month, day) with data for a symbol.
+func latestIndexedDate(sym SymbolID) (time.Time, bool) {
+	name := SymbolName(sym)
+	root := CanonicalPath(BaseDir, name)
+
+	years, err := os.ReadDir(root)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	var ys []int
+	for _, e := range years {
+		if !e.IsDir() {
+			continue
+		}
+		var y int
+		if _, err := fmt.Sscanf(strings.TrimSpace(e.Name()), "%d", &y); err == nil {
+			ys = append(ys, y)
+		}
+	}
+	if len(ys) == 0 {
+		return time.Time{}, false
+	}
+	sort.Ints(ys)
+
+	for yi := len(ys) - 1; yi >= 0; yi-- {
+		y := ys[yi]
+		yPath := CanonicalPath(root, fmt.Sprintf("%04d", y))
+		months, err := os.ReadDir(yPath)
+		if err != nil {
+			continue
+		}
+
+		var ms []int
+		for _, mEntry := range months {
+			if !mEntry.IsDir() {
+				continue
+			}
+			var m int
+			if _, err := fmt.Sscanf(strings.TrimSpace(mEntry.Name()), "%d", &m); err == nil {
+				ms = append(ms, m)
+			}
+		}
+		if len(ms) == 0 {
+			continue
+		}
+		sort.Ints(ms)
+
+		for mi := len(ms) - 1; mi >= 0; mi-- {
+			m := ms[mi]
+			dirPath := CanonicalPath(yPath, fmt.Sprintf("%02d", m))
+			idxPath := CanonicalPath(dirPath, "index.quantdev")
+
+			day, ok := maxDayInIndex(idxPath)
+			if ok {
+				return time.Date(y, time.Month(m), day, 0, 0, 0, 0, time.UTC), true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+func maxDayInIndex(idxPath string) (int, bool) {
+	f, err := os.Open(idxPath)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return 0, false
+	}
+	if string(hdr[0:4]) != IdxMagic {
+		return 0, false
+	}
+	count := binary.LittleEndian.Uint64(hdr[8:16])
+
+	var row [26]byte
+	maxDay := 0
+	for i := uint64(0); i < count; i++ {
+		if _, err := io.ReadFull(f, row[:]); err != nil {
+			break
+		}
+		d := int(binary.LittleEndian.Uint16(row[0:2]))
+		if d > maxDay {
+			maxDay = d
+		}
+	}
+	if maxDay == 0 {
+		return 0, false
+	}
+	return maxDay, true
+}
+
+func processDay(sym SymbolID, d time.Time) string {
+	name := SymbolName(sym)
+
 	y, m, day := d.Year(), int(d.Month()), d.Day()
 	dateStr := d.Format("2006-01-02")
 
-	dirPath := filepath.Join(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
-	idxPath := filepath.Join(dirPath, "index.quantdev")
-	dataPath := filepath.Join(dirPath, "data.quantdev")
+	dirPath := CanonicalPath(BaseDir, name, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
+	idxPath := CanonicalPath(dirPath, "index.quantdev")
+	dataPath := CanonicalPath(dirPath, "data.quantdev")
 
-	// First, check index without holding the lock to avoid unnecessary contention.
-	if isDayIndexed(idxPath, day) {
-		return "skip " + dateStr
-	}
-
-	// 1. Download ZIP
 	url := fmt.Sprintf("https://%s/%s/daily/%s/%s/%s-%s-%s.zip",
-		HostData, S3Prefix, DataSet, sym, sym, DataSet, dateStr)
+		HostData, S3Prefix, DataSet, name, name, DataSet, dateStr)
 
-	zipBytes, err := download(url)
+	tmpPath, err := downloadToTempFile(url)
 	if err != nil {
-		if err.Error() == "404" {
+		if errors.Is(err, errNotFound) {
 			return "missing_on_exchange " + dateStr
 		}
 		return fmt.Sprintf("error_dl %s %v", dateStr, err)
 	}
+	defer os.Remove(tmpPath)
 
-	// 2. Parse CSV -> GNC Blob
 	bufs := ingestBufferPool.Get().(*IngestBuffers)
 	bufs.Reset()
 	defer ingestBufferPool.Put(bufs)
 
-	gncBlob, count, err := streamZipToGNCBlob(zipBytes, bufs)
+	blob, count, err := streamZipToTradeBlobFile(tmpPath, bufs)
 	if err != nil {
 		return fmt.Sprintf("error_parse %s %v", dateStr, err)
 	}
@@ -169,15 +338,13 @@ func processDay(sym string, d time.Time) string {
 		return "empty " + dateStr
 	}
 
-	sum := sha256.Sum256(gncBlob)
+	sum := sha256.Sum256(blob)
 	cSum := binary.LittleEndian.Uint64(sum[:8])
 
-	// 3. Append to File (Thread Safe per-dir)
-	mu := getDirLock(dirPath)
+	mu := GetDirLock(dirPath)
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Re-check index inside lock to avoid races.
 	if isDayIndexed(idxPath, day) {
 		return "skip_race " + dateStr
 	}
@@ -188,117 +355,169 @@ func processDay(sym string, d time.Time) string {
 
 	fData, err := os.OpenFile(dataPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
-		return "error_io " + dateStr
+		return "error_io_data " + dateStr
 	}
 
 	stat, err := fData.Stat()
 	if err != nil {
-		fData.Close()
+		_ = fData.Close()
 		return "error_stat " + dateStr
 	}
 	offset := stat.Size()
 
-	if _, err := fData.Write(gncBlob); err != nil {
-		fData.Close()
+	if _, err := fData.Write(blob); err != nil {
+		_ = fData.Close()
 		return "error_write " + dateStr
+	}
+	if err := fData.Sync(); err != nil {
+		_ = fData.Close()
+		return "error_sync " + dateStr
 	}
 	if err := fData.Close(); err != nil {
 		return "error_close " + dateStr
 	}
 
-	if err := appendToIndex(idxPath, day, offset, len(gncBlob), cSum); err != nil {
+	if err := appendToIndex(idxPath, day, offset, len(blob), cSum); err != nil {
 		return "error_idx " + dateStr
 	}
 
 	return "ok " + dateStr
 }
 
-func download(url string) ([]byte, error) {
+// downloadToTempFile streams the response body into a temp file.
+func downloadToTempFile(url string) (string, error) {
 	var lastErr error
+
 	for attempt := 0; attempt < 3; attempt++ {
 		resp, err := httpClient.Get(url)
 		if err != nil {
 			lastErr = err
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
+
 		if resp.StatusCode == http.StatusNotFound {
 			resp.Body.Close()
-			return nil, fmt.Errorf("404")
+			return "", errNotFound
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("status %d", resp.StatusCode)
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
-		data, err := io.ReadAll(resp.Body)
+
+		tmp, err := os.CreateTemp("", "binance-*.zip")
+		if err != nil {
+			resp.Body.Close()
+			lastErr = err
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+
+		_, err = io.Copy(tmp, resp.Body)
 		resp.Body.Close()
 		if err != nil {
+			tmp.Close()
+			os.Remove(tmp.Name())
 			lastErr = err
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
-		return data, nil
+
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmp.Name())
+			lastErr = err
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+
+		return tmp.Name(), nil
 	}
+
 	if lastErr == nil {
 		lastErr = fmt.Errorf("download_failed")
 	}
-	return nil, lastErr
+	return "", lastErr
 }
 
-// Temporary struct for iterator exchange.
-// Since GOGC=200 and Green Tea is active, these small structs are cheap.
+// TradeRow reflects one raw Binance aggTrades CSV row.
 type TradeRow struct {
-	Price        int64
-	Qty          uint64
+	AggID        uint64
+	Price        float64
+	Qty          float64
+	FirstID      uint64
+	LastID       uint64
 	Time         int64
 	IsBuyerMaker bool
-	MatchCount   uint16
 }
 
-func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, error) {
-	r, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
+// streamZipToTradeBlobFile parses the first CSV in the ZIP on disk and converts
+// rows into a TBV1 blob.
+func streamZipToTradeBlobFile(zipPath string, bufs *IngestBuffers) ([]byte, uint64, error) {
+	ingestSem <- struct{}{}
+	defer func() { <-ingestSem }()
+
+	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer r.Close()
+
+	csvSeen := false
 
 	for _, f := range r.File {
 		if !strings.HasSuffix(f.Name, ".csv") {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			continue
+		if csvSeen {
+			return nil, 0, fmt.Errorf("multiple CSV files in archive")
+		}
+		csvSeen = true
+
+		if f.UncompressedSize64 > 0 {
+			estRows := int(f.UncompressedSize64 / 50)
+			if estRows < 1024 {
+				estRows = 1024
+			}
+			bufs.EnsureCap(estRows)
 		}
 
-		// Consuming the iterator here:
+		rc, err := f.Open()
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rc.Close()
+
 		count := 0
 		for row, err := range iterCSVTrades(rc) {
 			if err != nil {
-				// We now have the option to handle errors explicitly.
-				// For this pipeline, we treat format errors as fatal for the day
-				// to ensure data integrity.
-				rc.Close()
 				return nil, 0, err
 			}
-
-			bufs.Ps = append(bufs.Ps, row.Price)
-			bufs.Qs = append(bufs.Qs, row.Qty)
-			bufs.Ts = append(bufs.Ts, row.Time)
-			bufs.Buys = append(bufs.Buys, !row.IsBuyerMaker)
-			bufs.Ms = append(bufs.Ms, row.MatchCount)
+			bufs.AggIDs = append(bufs.AggIDs, row.AggID)
+			bufs.Prices = append(bufs.Prices, row.Price)
+			bufs.Qtys = append(bufs.Qtys, row.Qty)
+			bufs.FirstTradeID = append(bufs.FirstTradeID, row.FirstID)
+			bufs.LastTradeID = append(bufs.LastTradeID, row.LastID)
+			bufs.Times = append(bufs.Times, row.Time)
+			bufs.BuyerMaker = append(bufs.BuyerMaker, row.IsBuyerMaker)
 			count++
 		}
 
-		rc.Close()
-		return encodeGNC(bufs, count)
+		blob, err := encodeTradeBlock(bufs, count)
+		if err != nil {
+			return nil, 0, err
+		}
+		return blob, uint64(count), nil
 	}
-	return nil, 0, fmt.Errorf("no_csv")
+
+	if !csvSeen {
+		return nil, 0, fmt.Errorf("no_csv")
+	}
+	return nil, 0, fmt.Errorf("unreachable")
 }
 
-// iterCSVTrades yields parsed rows or errors.
-// Uses bufio.Scanner internally for SIMD-friendly line splitting.
+// iterCSVTrades streams TradeRow + error from a CSV reader via iter.Seq2.
 func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 	return func(yield func(TradeRow, error) bool) {
 		scanner := bufio.NewScanner(r)
@@ -306,33 +525,29 @@ func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 		scanner.Buffer(buf, 10*1024*1024)
 
 		firstLine := true
+		const scalar = 1e-8
 
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			line = bytes.TrimSpace(line)
 			if len(line) == 0 {
 				continue
 			}
+
 			if firstLine {
 				firstLine = false
-				// Skip header if present (starts with non-digit)
 				if line[0] < '0' || line[0] > '9' {
-					continue
+					continue // header
 				}
 			}
 
-			// Structural validation
 			if bytes.Count(line, []byte{','}) < 6 {
-				if !yield(TradeRow{}, fmt.Errorf("malformed line: missing columns")) {
-					return
-				}
 				continue
 			}
 
 			var row TradeRow
 			start, col := 0, 0
-			var firstID, lastID int64
 
-			// Parse fields
 			for col < 7 && start <= len(line) {
 				idx := bytes.IndexByte(line[start:], ',')
 				var field []byte
@@ -345,21 +560,23 @@ func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 				}
 
 				switch col {
-				case 1: // price
-					row.Price = fastParseFixed(field)
-				case 2: // quantity
+				case 0:
+					row.AggID = uint64(fastParseInt(field))
+				case 1:
+					row.Price = float64(fastParseFixed(field)) * scalar
+				case 2:
 					rawQ := fastParseFixed(field)
 					if rawQ < 0 {
 						rawQ = -rawQ
 					}
-					row.Qty = uint64(rawQ)
-				case 3: // first_trade_id
-					firstID = fastParseInt(field)
-				case 4: // last_trade_id
-					lastID = fastParseInt(field)
-				case 5: // transact_time
+					row.Qty = float64(rawQ) * scalar
+				case 3:
+					row.FirstID = uint64(fastParseInt(field))
+				case 4:
+					row.LastID = uint64(fastParseInt(field))
+				case 5:
 					row.Time = fastParseInt(field)
-				case 6: // is_buyer_maker
+				case 6:
 					if len(field) > 0 {
 						c := field[0]
 						if c == 't' || c == 'T' {
@@ -367,66 +584,56 @@ func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 						}
 					}
 				}
+
 				col++
 			}
-
-			matches := int64(1)
-			if lastID >= firstID {
-				matches = lastID - firstID + 1
-			}
-			if matches > 65535 {
-				matches = 65535
-			}
-			row.MatchCount = uint16(matches)
 
 			if !yield(row, nil) {
 				return
 			}
 		}
-
 		if err := scanner.Err(); err != nil {
 			yield(TradeRow{}, err)
 		}
 	}
 }
 
-// fastParseFixed parses a decimal string into 1e8 fixed-point int64.
-// It truncates beyond 8 decimal places and supports an optional leading '-'.
+// fastParseFixed parses "123.456" into 12345600 (scaled 1e8).
+// Assumes valid input format from Binance.
 func fastParseFixed(b []byte) int64 {
-	var num int64
-	var dec int
-	var seenDot bool
-	var neg bool
+	var val int64
+	var power int = 8
 
-	for i, c := range b {
-		if i == 0 && c == '-' {
-			neg = true
-			continue
-		}
+	i := 0
+	neg := false
+	if len(b) > 0 && b[0] == '-' {
+		neg = true
+		i++
+	}
+
+	for ; i < len(b); i++ {
+		c := b[i]
 		if c == '.' {
-			if !seenDot {
-				seenDot = true
-			}
-			continue
+			i++
+			break
 		}
-		if c < '0' || c > '9' {
-			continue
-		}
-		if !seenDot || dec < 8 {
-			num = num*10 + int64(c-'0')
-			if seenDot {
-				dec++
-			}
-		}
+		val = val*10 + int64(c-'0')
 	}
-	for dec < 8 {
-		num *= 10
-		dec++
+
+	for ; i < len(b); i++ {
+		val = val*10 + int64(b[i]-'0')
+		power--
 	}
+
+	for power > 0 {
+		val *= 10
+		power--
+	}
+
 	if neg {
-		num = -num
+		return -val
 	}
-	return num
+	return val
 }
 
 func fastParseInt(b []byte) int64 {
@@ -448,7 +655,7 @@ func fastParseInt(b []byte) int64 {
 	return n
 }
 
-// --- Index Management ---
+// --- Index management ---
 
 func isDayIndexed(idxPath string, day int) bool {
 	f, err := os.Open(idxPath)
@@ -456,10 +663,7 @@ func isDayIndexed(idxPath string, day int) bool {
 		return false
 	}
 	defer f.Close()
-	return checkIndex(f, day)
-}
 
-func checkIndex(f *os.File, day int) bool {
 	var hdr [16]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return false
@@ -467,16 +671,12 @@ func checkIndex(f *os.File, day int) bool {
 	if string(hdr[0:4]) != IdxMagic {
 		return false
 	}
-	version := binary.LittleEndian.Uint32(hdr[4:8])
-	if version != IdxVersion {
-		return false
-	}
-
 	count := binary.LittleEndian.Uint64(hdr[8:16])
+
 	var row [26]byte
 	for i := uint64(0); i < count; i++ {
 		if _, err := io.ReadFull(f, row[:]); err != nil {
-			return false
+			break
 		}
 		if int(binary.LittleEndian.Uint16(row[0:2])) == day {
 			return true
@@ -497,26 +697,23 @@ func appendToIndex(idxPath string, day int, offset int64, length int, csum uint6
 		return err
 	}
 
+	var count uint64
 	if stat.Size() == 0 {
 		var hdr [16]byte
 		copy(hdr[0:], IdxMagic)
 		binary.LittleEndian.PutUint32(hdr[4:], IdxVersion)
-		// count starts at 0, hdr[8:16] already zeroed
 		if _, err := f.Write(hdr[:]); err != nil {
+			return err
+		}
+	} else {
+		if _, err := f.Seek(8, io.SeekStart); err != nil {
+			return err
+		}
+		if err := binary.Read(f, binary.LittleEndian, &count); err != nil {
 			return err
 		}
 	}
 
-	// Read current count
-	if _, err := f.Seek(8, io.SeekStart); err != nil {
-		return err
-	}
-	var count uint64
-	if err := binary.Read(f, binary.LittleEndian, &count); err != nil {
-		return err
-	}
-
-	// Append row
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return err
 	}
@@ -530,9 +727,15 @@ func appendToIndex(idxPath string, day int, offset int64, length int, csum uint6
 		return err
 	}
 
-	// Update count
+	if err := f.Sync(); err != nil {
+		return err
+	}
+
 	if _, err := f.Seek(8, io.SeekStart); err != nil {
 		return err
 	}
-	return binary.Write(f, binary.LittleEndian, count+1)
+	if err := binary.Write(f, binary.LittleEndian, count+1); err != nil {
+		return err
+	}
+	return f.Sync()
 }

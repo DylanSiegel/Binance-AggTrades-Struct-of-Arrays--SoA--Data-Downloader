@@ -1,471 +1,318 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"sync"
-	"unique" // Go 1.23+ Interning
 	"unsafe"
 )
 
-// --- Memory Pools (Zero-Allocation Hot Path) ---
+// --- Ingest Buffers (per-day, before we encode the SoA blob) ---
 
 type IngestBuffers struct {
-	Ts, Ps []int64
-	Qs     []uint64
-	Ms     []uint16
-	Buys   []bool
-	// Scratch buffers for delta compression
-	TDeltas  []int32
-	PDeltas  []int64
-	QIDs     []uint32
-	SideBits []byte
+	AggIDs       []uint64
+	Prices       []float64
+	Qtys         []float64
+	FirstTradeID []uint64
+	LastTradeID  []uint64
+	Times        []int64
+	BuyerMaker   []bool
 }
 
 var ingestBufferPool = sync.Pool{
 	New: func() any {
-		// Use 1<<20 (approx 1 million) for clearer binary magnitude
-		const c = 1 << 20
+		const c = 1 << 20 // default capacity (~1M rows) for smaller days
 		return &IngestBuffers{
-			Ts:      make([]int64, 0, c),
-			Ps:      make([]int64, 0, c),
-			Qs:      make([]uint64, 0, c),
-			Ms:      make([]uint16, 0, c),
-			Buys:    make([]bool, 0, c),
-			TDeltas: make([]int32, GNCChunkSize),
-			PDeltas: make([]int64, GNCChunkSize),
-			QIDs:    make([]uint32, GNCChunkSize),
-			SideBits: make([]byte,
-				(GNCChunkSize+7)/8),
+			AggIDs:       make([]uint64, 0, c),
+			Prices:       make([]float64, 0, c),
+			Qtys:         make([]float64, 0, c),
+			FirstTradeID: make([]uint64, 0, c),
+			LastTradeID:  make([]uint64, 0, c),
+			Times:        make([]int64, 0, c),
+			BuyerMaker:   make([]bool, 0, c),
 		}
 	},
 }
 
 func (b *IngestBuffers) Reset() {
-	b.Ts = b.Ts[:0]
-	b.Ps = b.Ps[:0]
-	b.Qs = b.Qs[:0]
-	b.Ms = b.Ms[:0]
-	b.Buys = b.Buys[:0]
-	// Scratch arrays are reused as-is; they are always fully overwritten.
+	b.AggIDs = b.AggIDs[:0]
+	b.Prices = b.Prices[:0]
+	b.Qtys = b.Qtys[:0]
+	b.FirstTradeID = b.FirstTradeID[:0]
+	b.LastTradeID = b.LastTradeID[:0]
+	b.Times = b.Times[:0]
+	b.BuyerMaker = b.BuyerMaker[:0]
 }
 
-// DayColumns is the SoA representation of a single day's trades.
-type DayColumns struct {
-	Count int
-
-	Times   []int64
-	Prices  []float64
-	Qtys    []float64
-	Sides   []int8   // +1 buy, -1 sell
-	Matches []uint16 // number of underlying trades
-
-	// Helpers for inflation
-	ScratchQtyDict      []float64
-	ScratchChunkOffsets []uint32
+// EnsureCap ensures all backing slices have at least capacity n.
+func (b *IngestBuffers) EnsureCap(n int) {
+	if n <= 0 {
+		return
+	}
+	if cap(b.AggIDs) < n {
+		b.AggIDs = make([]uint64, 0, n)
+	}
+	if cap(b.Prices) < n {
+		b.Prices = make([]float64, 0, n)
+	}
+	if cap(b.Qtys) < n {
+		b.Qtys = make([]float64, 0, n)
+	}
+	if cap(b.FirstTradeID) < n {
+		b.FirstTradeID = make([]uint64, 0, n)
+	}
+	if cap(b.LastTradeID) < n {
+		b.LastTradeID = make([]uint64, 0, n)
+	}
+	if cap(b.Times) < n {
+		b.Times = make([]int64, 0, n)
+	}
+	if cap(b.BuyerMaker) < n {
+		b.BuyerMaker = make([]bool, 0, n)
+	}
 }
 
-var DayColumnPool = sync.Pool{
-	New: func() any {
-		return &DayColumns{
-			Times:               make([]int64, 0, 1_500_000),
-			Prices:              make([]float64, 0, 1_500_000),
-			Qtys:                make([]float64, 0, 1_500_000),
-			Sides:               make([]int8, 0, 1_500_000),
-			Matches:             make([]uint16, 0, 1_500_000),
-			ScratchQtyDict:      make([]float64, 0, 4096),
-			ScratchChunkOffsets: make([]uint32, 0, 128),
-		}
-	},
+// --- On-disk SoA header representation ---
+
+type tbHeader struct {
+	Rows     uint64
+	OffAgg   uint32
+	OffPrice uint32
+	OffQty   uint32
+	OffFirst uint32
+	OffLast  uint32
+	OffTime  uint32
+	OffBits  uint32
+	BitWords uint64
 }
 
-func (c *DayColumns) Reset() {
-	c.Count = 0
-	c.Times = c.Times[:0]
-	c.Prices = c.Prices[:0]
-	c.Qtys = c.Qtys[:0]
-	c.Sides = c.Sides[:0]
-	c.Matches = c.Matches[:0]
-	c.ScratchQtyDict = c.ScratchQtyDict[:0]
-	c.ScratchChunkOffsets = c.ScratchChunkOffsets[:0]
-}
-
-// --- Encoding Logic (Compression) ---
-
-func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
-	if count == 0 {
-		return nil, 0, nil
+// parseTBHeader validates header + bounds and returns layout info.
+func parseTBHeader(hdr []byte, blobLen uint64) (tbHeader, error) {
+	var h tbHeader
+	if len(hdr) < TBHdrSize {
+		return h, fmt.Errorf("header too short")
 	}
-	var buf bytes.Buffer
-	// Heuristic growth to prevent small re-allocations
-	buf.Grow(count * 18)
+	if string(hdr[0:4]) != TBMagic {
+		return h, fmt.Errorf("magic mismatch")
+	}
+	v := binary.LittleEndian.Uint32(hdr[4:8])
+	if v != TBVersion {
+		return h, fmt.Errorf("version mismatch: %d", v)
+	}
 
-	baseTime := bufs.Ts[0]
-	basePrice := bufs.Ps[0]
+	rows := binary.LittleEndian.Uint64(hdr[8:16])
+	if rows == 0 {
+		return h, fmt.Errorf("zero rows")
+	}
+	h.Rows = rows
+	h.OffAgg = binary.LittleEndian.Uint32(hdr[16:20])
+	h.OffPrice = binary.LittleEndian.Uint32(hdr[20:24])
+	h.OffQty = binary.LittleEndian.Uint32(hdr[24:28])
+	h.OffFirst = binary.LittleEndian.Uint32(hdr[28:32])
+	h.OffLast = binary.LittleEndian.Uint32(hdr[32:36])
+	h.OffTime = binary.LittleEndian.Uint32(hdr[36:40])
+	h.OffBits = binary.LittleEndian.Uint32(hdr[40:44])
 
-	// File Header
-	buf.WriteString(GNCMagic)
-	var scratch [8]byte
-	binary.LittleEndian.PutUint32(scratch[:4], uint32(count))
-	buf.Write(scratch[:4])
-	binary.LittleEndian.PutUint64(scratch[:], uint64(baseTime))
-	buf.Write(scratch[:])
-	binary.LittleEndian.PutUint64(scratch[:], uint64(basePrice))
-	buf.Write(scratch[:])
+	if blobLen < uint64(TBHdrSize) {
+		return h, fmt.Errorf("blob too small")
+	}
 
-	// Placeholder for Footer Offset
-	footerPos := buf.Len()
-	buf.Write(make([]byte, 8))
-
-	// OPTIMIZATION: Use unique.Handle for interning keys.
-	// This reduces memory overhead and speeds up map access on Zen 4.
-	qtyDict := make(map[unique.Handle[uint64]]uint32, 4096)
-
-	// OPTIMIZATION: Pre-allocate dictLog to avoid resizing during hot loop
-	dictLog := make([]uint64, 0, 4096)
-
-	var chunkOffsets []uint32
-
-	// Chunk Loop
-	for i := 0; i < count; i += GNCChunkSize {
-		end := i + GNCChunkSize
-		if end > count {
-			end = count
+	offs := []uint32{
+		h.OffAgg, h.OffPrice, h.OffQty,
+		h.OffFirst, h.OffLast, h.OffTime, h.OffBits,
+	}
+	for _, off := range offs {
+		if off < TBHdrSize {
+			return h, fmt.Errorf("offset %d < header size", off)
 		}
-		chunkOffsets = append(chunkOffsets, uint32(buf.Len()))
-		if err := encodeChunk(&buf, bufs, i, end, qtyDict, &dictLog); err != nil {
-			return nil, 0, err
+		if off%CacheLine != 0 {
+			return h, fmt.Errorf("offset %d not %d-byte aligned", off, CacheLine)
 		}
 	}
 
-	// Footer (Dictionary + Offsets)
-	footerStart := buf.Len()
-	binary.LittleEndian.PutUint32(scratch[:4], uint32(len(dictLog)))
-	buf.Write(scratch[:4])
-	for _, q := range dictLog {
-		binary.LittleEndian.PutUint64(scratch[:], q)
-		buf.Write(scratch[:])
-	}
-	binary.LittleEndian.PutUint32(scratch[:4], uint32(len(chunkOffsets)))
-	buf.Write(scratch[:4])
-	for _, off := range chunkOffsets {
-		binary.LittleEndian.PutUint32(scratch[:4], off)
-		buf.Write(scratch[:4])
-	}
-
-	// Update Footer Offset
-	final := buf.Bytes()
-	binary.LittleEndian.PutUint64(final[footerPos:], uint64(footerStart))
-	return final, uint64(count), nil
-}
-
-func encodeChunk(
-	w *bytes.Buffer,
-	bufs *IngestBuffers,
-	start, end int,
-	dict map[unique.Handle[uint64]]uint32, // Changed to unique.Handle
-	log *[]uint64,
-) error {
-	n := end - start
-	ts := bufs.Ts[start:end]
-	ps := bufs.Ps[start:end]
-	qs := bufs.Qs[start:end]
-	ms := bufs.Ms[start:end]
-	buys := bufs.Buys[start:end]
-
-	tD := bufs.TDeltas[:n]
-	pD := bufs.PDeltas[:n]
-	qIDs := bufs.QIDs[:n]
-	sBits := bufs.SideBits[:(n+7)/8]
-
-	for k := range sBits {
-		sBits[k] = 0
-	}
-
-	chunkBaseT := ts[0]
-	chunkBaseP := ps[0]
-	var lastT, lastP int64 = chunkBaseT, chunkBaseP
-
-	tD[0], pD[0] = 0, 0
-
-	// Helper closure using unique.Make
-	getQtyID := func(q uint64) uint32 {
-		h := unique.Make(q)
-		if id, ok := dict[h]; ok {
-			return id
+	validateCol := func(off uint32, elemSize uint64) error {
+		end := uint64(off) + rows*elemSize
+		if end > blobLen {
+			return fmt.Errorf("column out of range (off=%d)", off)
 		}
-		id := uint32(len(*log))
-		dict[h] = id
-		*log = append(*log, q)
-		return id
-	}
-
-	qIDs[0] = getQtyID(qs[0])
-	if buys[0] {
-		sBits[0] |= 1
-	}
-
-	for i := 1; i < n; i++ {
-		dt := ts[i] - lastT
-		dp := ps[i] - lastP
-		if dt > 2147483647 || dt < -2147483648 {
-			return fmt.Errorf("time delta overflow")
-		}
-		tD[i] = int32(dt)
-		lastT = ts[i]
-		pD[i] = dp
-		lastP = ps[i]
-		qIDs[i] = getQtyID(qs[i])
-		if buys[i] {
-			sBits[i/8] |= (1 << (i % 8))
-		}
-	}
-
-	// Chunk Header
-	var chHead [18]byte
-	binary.LittleEndian.PutUint16(chHead[0:], uint16(n))
-	binary.LittleEndian.PutUint64(chHead[2:], uint64(chunkBaseT))
-	binary.LittleEndian.PutUint64(chHead[10:], uint64(chunkBaseP))
-	w.Write(chHead[:])
-
-	// Write Compressed Vectors
-	w.Write(unsafeBytes(tD))
-	w.Write(unsafeBytes(pD))
-	w.Write(unsafeBytes(qIDs))
-	w.Write(unsafeBytes(ms))
-	w.Write(sBits)
-
-	return nil
-}
-
-// --- Inflation (Decompression / Structural Verification) ---
-
-func inflateGNCToColumns(rawBlob []byte, cols *DayColumns) (int, bool) {
-	// ----- 1. Header checks -----
-	if len(rawBlob) < 32 {
-		return 0, false
-	}
-	if string(rawBlob[0:4]) != GNCMagic {
-		return 0, false
-	}
-
-	totalRows := int(binary.LittleEndian.Uint32(rawBlob[4:8]))
-	if totalRows < 0 {
-		return 0, false
-	}
-
-	footerOffset := binary.LittleEndian.Uint64(rawBlob[24:32])
-	if footerOffset < 32 || footerOffset > uint64(len(rawBlob)) {
-		return 0, false
-	}
-
-	footer := rawBlob[footerOffset:]
-	if len(footer) < 8 {
-		// Need at least dictLen (4) + chunkCount (4)
-		return 0, false
-	}
-
-	// ----- 2. Dictionary & chunk offsets -----
-	dictLen := binary.LittleEndian.Uint32(footer[0:4])
-	pos := uint64(4)
-
-	// Check dictionary region
-	dictBytes := uint64(dictLen) * 8
-	if pos+dictBytes+4 > uint64(len(footer)) {
-		// +4 for chunkCount
-		return 0, false
-	}
-
-	// Ensure ScratchQtyDict capacity
-	if cap(cols.ScratchQtyDict) < int(dictLen) {
-		cols.ScratchQtyDict = make([]float64, 0, int(dictLen))
-	}
-	qtyDict := cols.ScratchQtyDict[:dictLen]
-
-	// Parse dictionary
-	for i := uint32(0); i < dictLen; i++ {
-		start := pos + uint64(i)*8
-		qRaw := binary.LittleEndian.Uint64(footer[start : start+8])
-		qtyDict[i] = float64(qRaw) / QtScale
-	}
-	pos += dictBytes
-
-	// chunkCount
-	if pos+4 > uint64(len(footer)) {
-		return 0, false
-	}
-	chunkCount := binary.LittleEndian.Uint32(footer[pos : pos+4])
-	pos += 4
-
-	// chunkOffsets array
-	offsetBytes := uint64(chunkCount) * 4
-	if pos+offsetBytes > uint64(len(footer)) {
-		return 0, false
-	}
-
-	if cap(cols.ScratchChunkOffsets) < int(chunkCount) {
-		cols.ScratchChunkOffsets = make([]uint32, 0, int(chunkCount))
-	}
-	chunkOffsets := cols.ScratchChunkOffsets[:chunkCount]
-
-	for i := uint32(0); i < chunkCount; i++ {
-		start := pos + uint64(i)*4
-		off := binary.LittleEndian.Uint32(footer[start : start+4])
-		chunkOffsets[i] = off
-	}
-
-	if chunkCount == 0 {
-		if totalRows != 0 {
-			return 0, false
-		}
-		cols.Reset()
-		return 0, true
-	}
-
-	// ----- 3. Validate chunk offsets & compute total rows from chunks -----
-	var rowsSeen int
-	prevOff := uint32(0)
-	for i := uint32(0); i < chunkCount; i++ {
-		off := chunkOffsets[i]
-
-		// Must be within [32, footerOffset)
-		if off < 32 || uint64(off) >= footerOffset {
-			return 0, false
-		}
-		if i > 0 && off <= prevOff {
-			// Must be strictly increasing
-			return 0, false
-		}
-		prevOff = off
-
-		// Each chunk must have at least 2 bytes for n
-		if uint64(off)+2 > footerOffset {
-			return 0, false
-		}
-		n := int(binary.LittleEndian.Uint16(rawBlob[off : off+2]))
-		if n <= 0 {
-			return 0, false
-		}
-		rowsSeen += n
-		if rowsSeen > totalRows {
-			return 0, false
-		}
-	}
-
-	if rowsSeen != totalRows {
-		return 0, false
-	}
-
-	// ----- 4. Allocate DayColumns capacity -----
-	if cap(cols.Times) < totalRows {
-		cols.Times = make([]int64, totalRows)
-		cols.Prices = make([]float64, totalRows)
-		cols.Qtys = make([]float64, totalRows)
-		cols.Sides = make([]int8, totalRows)
-		cols.Matches = make([]uint16, totalRows)
-	}
-	cols.Times = cols.Times[:totalRows]
-	cols.Prices = cols.Prices[:totalRows]
-	cols.Qtys = cols.Qtys[:totalRows]
-	cols.Sides = cols.Sides[:totalRows]
-	cols.Matches = cols.Matches[:totalRows]
-
-	// ----- 5. Decode each chunk with strict bounds -----
-	const chunkHeaderSize = 18
-	writePtr := 0
-
-	for i := int(uint32(0)); i < int(chunkCount); i++ {
-		startOff := int(chunkOffsets[i])
-		endOff := int(footerOffset)
-		if i+1 < int(chunkCount) {
-			next := int(chunkOffsets[i+1])
-			if next <= startOff {
-				return 0, false
-			}
-			if next < endOff {
-				endOff = next
-			}
-		}
-		if startOff < 0 || endOff > len(rawBlob) || startOff+chunkHeaderSize > endOff {
-			return 0, false
-		}
-
-		chunk := rawBlob[startOff:endOff]
-		n := int(binary.LittleEndian.Uint16(chunk[0:2]))
-		if n <= 0 {
-			return 0, false
-		}
-
-		// Base values
-		lastT := int64(binary.LittleEndian.Uint64(chunk[2:10]))
-		lastP := int64(binary.LittleEndian.Uint64(chunk[10:18]))
-
-		// Vector offsets (relative to chunk start)
-		pTime := chunkHeaderSize
-		pPrice := pTime + n*4
-		pQty := pPrice + n*8
-		pMatches := pQty + n*4
-		pSide := pMatches + n*2
-		sideBytesLen := (n + 7) / 8
-
-		needLen := pSide + sideBytesLen
-		if needLen > len(chunk) {
-			return 0, false
-		}
-
-		// Zero-copy views into the chunk
-		tDeltas := unsafe.Slice((*int32)(unsafe.Pointer(&chunk[pTime])), n)
-		pDeltas := unsafe.Slice((*int64)(unsafe.Pointer(&chunk[pPrice])), n)
-		qIDs := unsafe.Slice((*uint32)(unsafe.Pointer(&chunk[pQty])), n)
-		ms := unsafe.Slice((*uint16)(unsafe.Pointer(&chunk[pMatches])), n)
-		sideBytes := chunk[pSide : pSide+sideBytesLen]
-
-		// Decode rows
-		for j := 0; j < n; j++ {
-			lastT += int64(tDeltas[j])
-			lastP += pDeltas[j]
-
-			idx := writePtr + j
-			cols.Times[idx] = lastT
-			cols.Prices[idx] = float64(lastP) / PxScale
-
-			qID := qIDs[j]
-			if int(qID) < len(qtyDict) {
-				cols.Qtys[idx] = qtyDict[qID]
-			} else {
-				cols.Qtys[idx] = 0
-			}
-
-			bit := (sideBytes[j/8] >> (j % 8)) & 1
-			if bit == 1 {
-				cols.Sides[idx] = +1
-			} else {
-				cols.Sides[idx] = -1
-			}
-
-			cols.Matches[idx] = ms[j]
-		}
-
-		writePtr += n
-	}
-
-	if writePtr != totalRows {
-		return 0, false
-	}
-
-	cols.Count = totalRows
-	return totalRows, true
-}
-
-// --- Helpers ---
-
-func unsafeBytes[T any](s []T) []byte {
-	if len(s) == 0 {
 		return nil
 	}
-	return unsafe.Slice(
-		(*byte)(unsafe.Pointer(unsafe.SliceData(s))),
-		len(s)*int(unsafe.Sizeof(*new(T))),
-	)
+
+	if err := validateCol(h.OffAgg, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffPrice, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffQty, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffFirst, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffLast, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffTime, 8); err != nil {
+		return h, err
+	}
+
+	bitWords := (rows + 63) / 64
+	if bitWords == 0 {
+		return h, fmt.Errorf("invalid bitWords")
+	}
+	bitsEnd := uint64(h.OffBits) + bitWords*8
+	if bitsEnd > blobLen {
+		return h, fmt.Errorf("bitset out of range")
+	}
+	h.BitWords = bitWords
+	return h, nil
+}
+
+// lightTBHeaderCheck is used by checker.go: read header + trust row count.
+func lightTBHeaderCheck(hdr []byte, blobLen uint64) (rows uint32, ok bool) {
+	h, err := parseTBHeader(hdr, blobLen)
+	if err != nil {
+		return 0, false
+	}
+	const maxUint32 = ^uint32(0)
+	if h.Rows > uint64(maxUint32) {
+		return 0, false
+	}
+	return uint32(h.Rows), true
+}
+
+// --- TradeBlock: zero-copy view over a blob ---
+
+type TradeBlock struct {
+	Count int
+
+	AggTradeIDs   []uint64
+	Prices        []float64
+	Quantities    []float64
+	FirstTradeIDs []uint64
+	LastTradeIDs  []uint64
+	Times         []int64
+
+	BuyerBits []uint64
+}
+
+// mapTradeBlock creates a view over raw blob without extra allocations.
+// Slices alias the backing array of raw.
+func mapTradeBlock(raw []byte) (*TradeBlock, error) {
+	h, err := parseTBHeader(raw, uint64(len(raw)))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < TBHdrSize {
+		return nil, fmt.Errorf("short blob")
+	}
+
+	count := int(h.Rows)
+	if count < 0 {
+		return nil, fmt.Errorf("negative count")
+	}
+
+	tb := &TradeBlock{Count: count}
+	base := unsafe.Pointer(&raw[0])
+
+	tb.AggTradeIDs = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffAgg))), count)
+	tb.Prices = unsafe.Slice((*float64)(unsafe.Add(base, uintptr(h.OffPrice))), count)
+	tb.Quantities = unsafe.Slice((*float64)(unsafe.Add(base, uintptr(h.OffQty))), count)
+	tb.FirstTradeIDs = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffFirst))), count)
+	tb.LastTradeIDs = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffLast))), count)
+	tb.Times = unsafe.Slice((*int64)(unsafe.Add(base, uintptr(h.OffTime))), count)
+	tb.BuyerBits = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffBits))), int(h.BitWords))
+
+	return tb, nil
+}
+
+// IsBuyerMaker checks the boolean bitset efficiently with BCE hints.
+func (tb *TradeBlock) IsBuyerMaker(i int) bool {
+	// Single unsigned compare handles negative and >=Count.
+	if uint(i) >= uint(tb.Count) {
+		return false
+	}
+
+	wordIdx := i / 64
+	bitIdx := i % 64
+
+	// BCE hint: prove wordIdx is in bounds so the compiler can elide checks.
+	if wordIdx >= len(tb.BuyerBits) {
+		return false
+	}
+
+	return (tb.BuyerBits[wordIdx] & (1 << bitIdx)) != 0
+}
+
+// --- Encoding: from IngestBuffers -> SoA blob ---
+
+func align64(off int) int {
+	return (off + CacheLine - 1) &^ (CacheLine - 1)
+}
+
+// encodeTradeBlock converts a day's IngestBuffers into one TBV1 blob.
+func encodeTradeBlock(bufs *IngestBuffers, count int) ([]byte, error) {
+	if count == 0 {
+		return nil, nil
+	}
+
+	u64Size := count * 8
+	f64Size := count * 8
+	bitWords := (count + 63) / 64
+	bitsetSize := bitWords * 8
+
+	offAgg := align64(TBHdrSize)
+	offPrice := align64(offAgg + u64Size)
+	offQty := align64(offPrice + f64Size)
+	offFirst := align64(offQty + f64Size)
+	offLast := align64(offFirst + u64Size)
+	offTime := align64(offLast + u64Size)
+	offBits := align64(offTime + u64Size)
+
+	total := offBits + bitsetSize
+	totalAligned := align64(total)
+
+	blob := make([]byte, totalAligned)
+
+	// Header
+	hdr := blob[:TBHdrSize]
+	copy(hdr[0:4], TBMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], TBVersion)
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(count))
+	binary.LittleEndian.PutUint32(hdr[16:20], uint32(offAgg))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(offPrice))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(offQty))
+	binary.LittleEndian.PutUint32(hdr[28:32], uint32(offFirst))
+	binary.LittleEndian.PutUint32(hdr[32:36], uint32(offLast))
+	binary.LittleEndian.PutUint32(hdr[36:40], uint32(offTime))
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(offBits))
+
+	// Column views
+	base := unsafe.Pointer(&blob[0])
+
+	aggSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offAgg))), count)
+	priceSlice := unsafe.Slice((*float64)(unsafe.Add(base, uintptr(offPrice))), count)
+	qtySlice := unsafe.Slice((*float64)(unsafe.Add(base, uintptr(offQty))), count)
+	firstSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offFirst))), count)
+	lastSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offLast))), count)
+	timeSlice := unsafe.Slice((*int64)(unsafe.Add(base, uintptr(offTime))), count)
+	bitWordsSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offBits))), bitWords)
+
+	copy(aggSlice, bufs.AggIDs[:count])
+	copy(priceSlice, bufs.Prices[:count])
+	copy(qtySlice, bufs.Qtys[:count])
+	copy(firstSlice, bufs.FirstTradeID[:count])
+	copy(lastSlice, bufs.LastTradeID[:count])
+	copy(timeSlice, bufs.Times[:count])
+
+	for i := 0; i < count; i++ {
+		if bufs.BuyerMaker[i] {
+			wordIdx := i / 64
+			bitIdx := i % 64
+			bitWordsSlice[wordIdx] |= (1 << bitIdx)
+		}
+	}
+
+	return blob, nil
 }

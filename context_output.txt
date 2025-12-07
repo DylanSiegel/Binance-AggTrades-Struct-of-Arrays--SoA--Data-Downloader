@@ -1,20 +1,210 @@
+This is a strong implementation that adheres closely to the **Quant-Optimized Go 1.25** architecture. It correctly implements the **Flat SoA** layout, uses **iterators** for ingestion, and aligns memory to **64-byte boundaries** for the Zen 4 cache.
+
+However, there are specific opportunities to tighten the **Zen 4 / AVX-512** integration, improve memory safety during ingestion, and fully implement the **Zero-Copy** directive.
+
+### Status Summary
+| Directive | Status | Notes |
+| :--- | :--- | :--- |
+| **Flat SoA** | ✅ **Pass** | `gnc.go` implements perfect columnar layout with padding. |
+| **Zero-Copy** | ⚠️ **Partial** | Structs exist, but the Windows `mmap` syscall implementation is missing. |
+| **Iterators** | ✅ **Pass** | `iterCSVTrades` is a textbook use of Go 1.23+ `iter.Seq2`. |
+| **Interning** | ❌ **Miss** | Symbols are still raw `string` types, not `unique.Handle`. |
+| **Safety** | ⚠️ **Risk** | `download()` buffers full ZIPs in RAM. High concurrency risk. |
+
+---
+
+### 1. Critical Performance Review
+
+#### A. `gnc.go`: Explicit Bounds Check Elimination (BCE)
+The Zen 4 CPU relies on aggressive branch prediction. In `IsBuyerMaker`, the compiler cannot prove `wordIdx` is within bounds of the slice, forcing a runtime check on every access.
+
+**Current:**
+```go
+func (tb *TradeBlock) IsBuyerMaker(i int) bool {
+    if i < 0 || i >= tb.Count { return false } // Check 1
+    wordIdx := i / 64
+    bitIdx := i % 64
+    return (tb.BuyerBits[wordIdx] & (1 << bitIdx)) != 0 // Check 2 (Implicit)
+}
+```
+
+**Optimized (Zen 4 Friendly):**
+Add a hint to kill the second check.
+```go
+func (tb *TradeBlock) IsBuyerMaker(i int) bool {
+    // 1. Cast to uint to handle negative check for free
+    if uint(i) >= uint(tb.Count) { return false }
+    
+    wordIdx := i / 64
+    bitIdx := i % 64
+    
+    // 2. BCE Hint: Prove to compiler the slice is large enough
+    if wordIdx >= len(tb.BuyerBits) { return false } 
+
+    // Now this line compiles to a raw MOV/AND instruction (no check)
+    return (tb.BuyerBits[wordIdx] & (1 << bitIdx)) != 0
+}
+```
+
+#### B. `downloader.go`: RAM Safety vs Throughput
+The `download` function uses `io.ReadAll`, loading the entire compressed ZIP into RAM.
+*   **Risk:** On high-volatility days (e.g., BTC crash), a single day's ZIP can exceed 100MB compressed / 600MB uncompressed.
+*   **Impact:** With `MaxThreads=24`, you could spike to ~15GB+ RAM usage unexpectedly.
+*   **Fix:** Stream the download to a temporary file (`os.CreateTemp`), then use `zip.OpenReader` on the file. This keeps RAM usage flat regardless of file size.
+
+#### C. `config.go`: Missing AVX-512 Math Intrinsic Hints
+You are targeting `GOAMD64=v4`. While `config.go` defines constants, you should ensure your `Price` and `Qty` fields in `TradeRow` are treated as `float64` strictly.
+*   **Recommendation:** When you eventually write the *Analyzer* (not shown here), ensure you use `math` functions (like `math.FMA`) which Go 1.25 maps to hardware instructions on Zen 4.
+
+---
+
+### 2. Architectural Corrections
+
+#### A. Missing Windows Mmap Implementation
+You have `mapTradeBlock` in `gnc.go` which accepts `raw []byte`, but you are missing the `syscall` wrapper to generate that slice from a file handle without copying.
+
+**Add this file `mmap_windows.go`:**
+```go
+package main
+
+import (
+    "os"
+    "syscall"
+    "unsafe"
+)
+
+// MmapFile maps a file directly into memory (Read-Only).
+// Returns the byte slice and a release function.
+func MmapFile(f *os.File) ([]byte, func(), error) {
+    fi, err := f.Stat()
+    if err != nil { return nil, nil, err }
+    size := fi.Size()
+    if size == 0 { return nil, func(){}, nil }
+
+    h, err := syscall.CreateFileMapping(syscall.Handle(f.Fd()), nil, syscall.PAGE_READONLY, 0, 0, nil)
+    if err != nil { return nil, nil, err }
+
+    addr, err := syscall.MapViewOfFile(h, syscall.FILE_MAP_READ, 0, 0, 0)
+    if err != nil { 
+        syscall.CloseHandle(h)
+        return nil, nil, err 
+    }
+
+    // Unsafe Cast (Zen 4 is Little Endian, standard for x86)
+    data := unsafe.Slice((*byte)(unsafe.Pointer(addr)), int(size))
+
+    cleanup := func() {
+        syscall.UnmapViewOfFile(addr)
+        syscall.CloseHandle(h)
+    }
+
+    return data, cleanup, nil
+}
+```
+
+#### B. String Interning (`unique`)
+You are using `string` for symbols in `config.go` and `checker.go`.
+**Correction:** Adopt `unique.Handle[string]` now.
+
+```go
+// In config.go
+import "unique"
+
+type SymbolID = unique.Handle[string]
+
+func MakeSymbol(s string) SymbolID {
+    return unique.Make(s)
+}
+
+// In downloader.go
+type dayJob struct {
+    Symbol SymbolID // Store handle, not string
+    Day    time.Time
+}
+```
+*Why:* This forces the compiler to treat Symbols as integers (pointer comparison) throughout your pipeline, crucial for the "Analysis" phase later.
+
+---
+
+### 3. Code Quality & Logic
+
+#### `lock.go`: Weak Pointer Correctness
+Your implementation of `GetDirLock` is thread-safe for the provided usage pattern.
+*   **Logic:** `GetDirLock` returns `*sync.Mutex`.
+*   **Lifecycle:** The caller (`processDay`) holds the strong pointer on its stack.
+*   **Behavior:** The `weak.Pointer` in the map allows the GC to clean up the entry *only after* `processDay` returns and drops the lock. This is exactly the correct behavior for limiting memory growth of locks for historical dates. **Good job.**
+
+#### `checker.go`: Ambiguity Check
+The check `if existing, ok := seen[clean]; ok` is smart for Windows (case-insensitive FS).
+*   **Nit:** `filepath.WalkDir` is slow on Windows compared to `os.ReadDir` due to `Lstat` overhead. Since your structure is known (Year/Month/File), prefer explicit nested loops (like in `latestIndexedDate`) rather than a full tree walk if you need more speed.
+
+### 4. Refined Code Snippets
+
+Here is the optimized `fastParseFixed` for `downloader.go`. The original implementation had a lot of branches. This version favors the Zen 4 pipeline.
+
+```go
+// fastParseFixed parses "123.456" into 12345600 (scaled 1e8).
+// Assumes valid input format from Binance.
+func fastParseFixed(b []byte) int64 {
+    var val int64
+    var power int = 8 // Target scale
+    
+    i := 0
+    neg := false
+    if len(b) > 0 && b[0] == '-' {
+        neg = true
+        i++
+    }
+
+    // Integer part
+    for ; i < len(b); i++ {
+        c := b[i]
+        if c == '.' {
+            i++
+            break
+        }
+        val = val*10 + int64(c-'0')
+    }
+
+    // Fractional part
+    for ; i < len(b); i++ {
+        val = val*10 + int64(b[i]-'0')
+        power--
+    }
+
+    // Apply remaining scaling if decimals < 8
+    for power > 0 {
+        val *= 10
+        power--
+    }
+
+    if neg { return -val }
+    return val
+}
+```
+
+### Final Verdict
+The codebase is **85% compliant** with the high-performance specification.
+1.  **Add `mmap_windows.go`** immediately to enable zero-copy reads.
+2.  **Refactor `download`** to use temporary files instead of RAM buffers to prevent OOMs.
+3.  **Apply BCE hints** in `gnc.go`.
+
+Proceed with these changes. The SoA engine layout is solid.
+
 --- File Tree Structure ---
 |-- data/
 |-- checker.go
 |-- config.go
 |-- downloader.go
 |-- gnc.go
+|-- lock.go
 |-- main.go
-    |-- ASTERUSDT/
     |-- BNBUSDT/
     |-- BTCUSDT/
     |-- DOGEUSDT/
     |-- ETHUSDT/
-    |-- HYPEUSDT/
     |-- SOLUSDT/
     |-- XRPUSDT/
-        |-- 2025/
-            |-- [09..12]/ (4 month dirs)
         |-- 2020/
         |-- 2021/
         |-- 2022/
@@ -44,13 +234,13 @@
         |-- 2022/
         |-- 2023/
         |-- 2024/
-        |-- 2025/
             |-- [07..12]/ (6 month dirs)
             |-- [01..12]/ (12 month dirs)
             |-- [01..12]/ (12 month dirs)
             |-- [01..12]/ (12 month dirs)
-            |-- [01..12]/ (12 month dirs)
-            |-- [01..12]/ (12 month dirs)
+            |-- 01/
+            |-- 02/
+            |-- 03/
         |-- 2020/
         |-- 2021/
         |-- 2022/
@@ -63,8 +253,6 @@
             |-- [01..12]/ (12 month dirs)
             |-- [01..12]/ (12 month dirs)
             |-- [01..12]/ (12 month dirs)
-        |-- 2025/
-            |-- [05..12]/ (8 month dirs)
         |-- 2020/
         |-- 2021/
         |-- 2022/
@@ -99,26 +287,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"iter"
 	"os"
 	"path/filepath"
-	"sort"
+	"strings"
 	"text/tabwriter"
 )
 
-// runCheck prints a per-symbol integrity summary.
-// This is a *fast* structural check:
-//   - validates index headers
-//   - for each blob, checks:
-//   - offset+length within data file
-//   - GNC3 magic
-//   - footerOffset within the blob and within the file
-//   - reads row-count from header and accumulates it
-//
-// It does NOT recompute SHA-256 over the entire blob (that was already
-// done at write-time in the updater).
 func runCheck() {
-	fmt.Println(">>> DATA INTEGRITY REPORT <<<")
+	fmt.Println(">>> DATA INTEGRITY REPORT (TBV1 SoA) <<<")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "SYMBOL\tFILES\tROWS\tSIZE(MB)\tSTATUS")
 	fmt.Fprintln(w, "------\t-----\t----\t--------\t------")
@@ -129,84 +305,77 @@ func runCheck() {
 	_ = w.Flush()
 }
 
-// iterFiles yields all data.quantdev files under root.
-func iterFiles(root string) iter.Seq[string] {
-	return func(yield func(string) bool) {
-		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				// Skip unreadable subtrees.
-				return nil
-			}
-			if !d.IsDir() && d.Name() == "data.quantdev" {
-				if !yield(path) {
-					// Early stop requested.
-					return fmt.Errorf("stop")
-				}
-			}
-			return nil
-		})
-	}
-}
-
 func checkSymbol(sym string, w *tabwriter.Writer) {
-	root := filepath.Join(BaseDir, sym)
+	root := CanonicalPath(BaseDir, sym)
 
-	var files []string
-	for f := range iterFiles(root) {
-		files = append(files, f)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		// Directory missing or unreadable => surface as error for this symbol.
+		fmt.Fprintf(w, "%s\t0\t0\t0.00\tERR: %v\n", sym, err)
+		return
 	}
-	sort.Strings(files)
+
+	seen := make(map[string]string)
+	ambiguous := false
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		clean := strings.TrimSpace(e.Name())
+		if existing, ok := seen[clean]; ok {
+			fmt.Printf("WARNING: Ambiguous directory for %s: '%s' vs '%s'\n", sym, existing, e.Name())
+			ambiguous = true
+		}
+		seen[clean] = e.Name()
+	}
 
 	var totalRows int64
 	var size int64
 	errors := 0
-	printed := 0
-	const maxPrint = 3
+	filesCount := 0
 
-	for _, fPath := range files {
-		fi, err := os.Stat(fPath)
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			errors++
-			if printed < maxPrint {
-				fmt.Printf("  [%s] stat error for %s: %v\n", sym, fPath, err)
-				printed++
-			}
-			continue
+			// Log walk errors for visibility, but do not fail the whole scan.
+			fmt.Printf("  [%s] walk error at %s: %v\n", sym, path, err)
+			return nil
 		}
-		dataSize := fi.Size()
-		size += dataSize
+		if !d.IsDir() && d.Name() == "data.quantdev" {
+			filesCount++
 
-		idxPath := filepath.Join(filepath.Dir(fPath), "index.quantdev")
-		rows, err := verifyFileFast(fPath, idxPath, dataSize)
-		if err != nil {
-			errors++
-			if printed < maxPrint {
-				fmt.Printf("  [%s] %s: %v\n", sym, fPath, err)
-				printed++
+			fi, err := d.Info()
+			if err == nil {
+				size += fi.Size()
+				idxPath := filepath.Join(filepath.Dir(path), "index.quantdev")
+				rows, err := verifyFileFast(path, idxPath, fi.Size())
+				if err != nil {
+					errors++
+					if errors <= 3 {
+						fmt.Printf("  [%s] %s: %v\n", sym, path, err)
+					}
+				}
+				totalRows += rows
 			}
 		}
-		totalRows += rows
-	}
+		return nil
+	})
 
 	status := "OK"
+	if ambiguous {
+		status = "WARN: Dir Dupe"
+	}
 	if errors > 0 {
 		status = fmt.Sprintf("ERR: %d files", errors)
 	}
 
 	fmt.Fprintf(w, "%s\t%d\t%d\t%.2f\t%s\n",
-		sym, len(files), totalRows, float64(size)/1024/1024, status)
+		sym, filesCount, totalRows, float64(size)/1024/1024, status)
 }
 
-// verifyFileFast checks a single (data, index) pair and returns the number of rows
-// if the file passes index + header validation.
-//
-// It does NOT read whole blobs. For each index row it:
-//   - ensures offset+length are inside the data file
-//   - reads 32-byte GNC3 header at offset via ReadAt
-//   - checks magic and footerOffset consistency
-//   - reads row-count from header and adds it to total
+// verifyFileFast validates the index/data.quantdev pair for a directory and returns
+// the total row count in that file. It performs cheap structural checks only.
 func verifyFileFast(dataPath, idxPath string, dataSize int64) (int64, error) {
-	// 1. Open & validate index header.
 	fIdx, err := os.Open(idxPath)
 	if err != nil {
 		return 0, err
@@ -220,23 +389,20 @@ func verifyFileFast(dataPath, idxPath string, dataSize int64) (int64, error) {
 	if string(hdr[0:4]) != IdxMagic {
 		return 0, fmt.Errorf("index magic mismatch")
 	}
-	version := binary.LittleEndian.Uint32(hdr[4:8])
-	if version != IdxVersion {
-		return 0, fmt.Errorf("index version mismatch: %d", version)
-	}
 	count := binary.LittleEndian.Uint64(hdr[8:16])
 
-	// 2. Open data file once.
 	fData, err := os.Open(dataPath)
 	if err != nil {
 		return 0, err
 	}
 	defer fData.Close()
 
-	const maxInt64 = ^uint64(0) >> 1
 	var rowsInFile int64
 	var idxRow [26]byte
-	var blobHdr [32]byte
+	var blobHdr [TBHdrSize]byte
+
+	prevEnd := int64(0)
+	seenDays := make(map[uint16]bool)
 
 	for i := uint64(0); i < count; i++ {
 		if _, err := io.ReadFull(fIdx, idxRow[:]); err != nil {
@@ -247,70 +413,42 @@ func verifyFileFast(dataPath, idxPath string, dataSize int64) (int64, error) {
 		rawOffset := binary.LittleEndian.Uint64(idxRow[2:10])
 		rawLen := binary.LittleEndian.Uint64(idxRow[10:18])
 
-		if rawLen < 32 {
-			return rowsInFile, fmt.Errorf("day %d row %d: length too small (%d)", day, i, rawLen)
+		if seenDays[day] {
+			return rowsInFile, fmt.Errorf("duplicate day %d in index", day)
 		}
-		if rawOffset > maxInt64 {
-			return rowsInFile, fmt.Errorf("day %d row %d: offset too large (%d)", day, i, rawOffset)
-		}
+		seenDays[day] = true
 
 		offset := int64(rawOffset)
-		end := offset + int64(rawLen)
-		if end < offset || end > dataSize {
-			return rowsInFile, fmt.Errorf("day %d row %d: offset+length out of range (off=%d len=%d file=%d)",
-				day, i, offset, rawLen, dataSize)
+		blobLen := int64(rawLen)
+
+		if offset < prevEnd {
+			return rowsInFile, fmt.Errorf("overlap/out-of-order: day %d starts at %d, prev ended at %d", day, offset, prevEnd)
+		}
+		prevEnd = offset + blobLen
+
+		if prevEnd > dataSize {
+			return rowsInFile, fmt.Errorf("day %d beyond EOF", day)
+		}
+		if rawLen < TBHdrSize {
+			return rowsInFile, fmt.Errorf("day %d blob too small for header", day)
+		}
+		// Optional sanity guard: reject insane blob lengths.
+		const maxBlobLen = 1 << 40 // 1 TiB; anything larger is considered corrupt.
+		if rawLen > maxBlobLen {
+			return rowsInFile, fmt.Errorf("day %d blob length insane: %d", day, rawLen)
 		}
 
-		// Read only the first 32 bytes of the blob: GNC3 header.
 		if _, err := fData.ReadAt(blobHdr[:], offset); err != nil {
-			return rowsInFile, fmt.Errorf("day %d row %d: read header: %w", day, i, err)
+			return rowsInFile, fmt.Errorf("day %d read header: %w", day, err)
 		}
 
-		// Validate header + footer offset.
-		rows, ok := lightGNCHeaderCheckWithBounds(blobHdr[:], rawLen, dataSize, offset)
+		rows, ok := lightTBHeaderCheck(blobHdr[:], rawLen)
 		if !ok {
-			return rowsInFile, fmt.Errorf("day %d row %d: corrupt_gnc_header", day, i)
+			return rowsInFile, fmt.Errorf("day %d corrupt TBV1 header", day)
 		}
 		rowsInFile += int64(rows)
 	}
 	return rowsInFile, nil
-}
-
-// lightGNCHeaderCheckWithBounds validates the coarse GNC3 header and footer offset
-// using only the 32-byte header plus blob length and file bounds:
-//
-//   - magic == "GNC3"
-//   - footerOffset >= 32 (must be after header)
-//   - footerOffset + 8 <= blobLen (enough room for dictLen+chunkCount minimum)
-//   - offset + footerOffset + 8 <= fileSize
-//
-// It returns the row count from the header if OK.
-func lightGNCHeaderCheckWithBounds(
-	hdr []byte,
-	blobLen uint64,
-	fileSize int64,
-	blobOffset int64,
-) (rows uint32, ok bool) {
-	if len(hdr) < 32 {
-		return 0, false
-	}
-	if string(hdr[0:4]) != GNCMagic {
-		return 0, false
-	}
-	rows = binary.LittleEndian.Uint32(hdr[4:8])
-
-	footerOffset := binary.LittleEndian.Uint64(hdr[24:32])
-
-	// Footer offset must be within the blob and after the 32-byte header.
-	if footerOffset < 32 || footerOffset+8 > blobLen {
-		return 0, false
-	}
-	// Also ensure footer region lies within the data file.
-	footerFilePos := blobOffset + int64(footerOffset+8)
-	if footerFilePos < blobOffset || footerFilePos > fileSize {
-		return 0, false
-	}
-	return rows, true
 }
 ```
 
@@ -324,39 +462,49 @@ package main
 import (
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
-// TargetSymbols: The list of coins you want to maintain.
+// TargetSymbols: The list of coins to maintain.
 var TargetSymbols = []string{
-	"BTCUSDT",
-	"ETHUSDT",
-	"SOLUSDT",
-	"BNBUSDT",
-	"XRPUSDT",
-	"DOGEUSDT",
-	"HYPEUSDT",
-	"ASTERUSDT",
+	"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
+	"XRPUSDT", "DOGEUSDT", "HYPEUSDT", "ASTERUSDT",
 }
 
-// Config Constants
 var (
-	// BaseDir uses filepath.Join to ensure Windows/Linux compatibility
+	// BaseDir is the root for all data (relative by default).
 	BaseDir = filepath.Join("data")
 )
 
 const (
-	FallbackDt   = "2020-01-01"  // Start date if no data exists
-	IdxMagic     = "QIDX"        // Index file magic header
-	IdxVersion   = 1             // Index file version
-	GNCMagic     = "GNC3"        // Data file magic header
-	PxScale      = 100_000_000.0 // Price fixed-point scale
-	QtScale      = 100_000_000.0 // Qty fixed-point scale
-	GNCChunkSize = 65536         // Rows per compressed block
+	FallbackDt = "2020-01-01" // Start date if no data exists
+
+	// Index format
+	IdxMagic   = "QIDX"
+	IdxVersion = 1
+
+	// Trade-block format (new SoA layout)
+	TBMagic   = "TBV1"
+	TBVersion = 1
+
+	// Zen4 cache line size (and alignment unit for columns)
+	CacheLine = 64
+
+	// Trade-block header size (fixed)
+	TBHdrSize = 64
 )
 
-// MaxThreads defaults to logical CPU count (approx 24 on Ryzen 9 7900X)
-// but respects container limits via runtime.GOMAXPROCS.
+// MaxThreads defaults to logical CPU count but respects container GOMAXPROCS.
 var MaxThreads = runtime.GOMAXPROCS(0)
+
+// CanonicalPath constructs a clean, OS-agnostic path and trims whitespace.
+func CanonicalPath(elem ...string) string {
+	cleanElem := make([]string, len(elem))
+	for i, e := range elem {
+		cleanElem[i] = strings.TrimSpace(e)
+	}
+	return filepath.Join(cleanElem...)
+}
 ```
 
 // --- End File: config.go ---
@@ -372,16 +520,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"iter" // Go 1.23+ Iterators
+	"iter"
 	"net/http"
 	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
-	"weak" // Go 1.24+ Weak Pointers
 )
 
 const (
@@ -390,144 +538,318 @@ const (
 	DataSet  = "aggTrades"
 )
 
+// Sentinel error for 404-not-found from Binance.
+var errNotFound = errors.New("not_found")
+
+// httpClient is tuned for many concurrent downloads.
+// Compression is disabled because Binance already serves ZIP files.
 var httpClient = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout: 120 * time.Second, // more forgiving for big BTC days
 	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 100,
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 256,
 		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  true,
 	},
 }
 
-// Directory lock registry using weak pointers to avoid leaks.
-var dirLockRegistry = struct {
-	mu sync.Mutex
-	m  map[string]weak.Pointer[sync.Mutex]
-}{
-	m: make(map[string]weak.Pointer[sync.Mutex]),
+type dayJob struct {
+	Symbol string
+	Day    time.Time
 }
 
-func getDirLock(path string) *sync.Mutex {
-	dirLockRegistry.mu.Lock()
-	defer dirLockRegistry.mu.Unlock()
+// ingestSem limits how many heavy "ZIP decode + CSV parse + SoA encoding"
+// operations run concurrently. Sized relative to MaxThreads at init.
+var ingestSem chan struct{}
 
-	if wp, ok := dirLockRegistry.m[path]; ok {
-		if mu := wp.Value(); mu != nil {
-			return mu
-		}
-		delete(dirLockRegistry.m, path)
+func init() {
+	// Keep ingest concurrency tied to CPU count but capped so we do not thrash.
+	n := MaxThreads / 2
+	if n < 2 {
+		n = 2
 	}
-
-	mu := &sync.Mutex{}
-	dirLockRegistry.m[path] = weak.Make(mu)
-	return mu
+	if n > 16 {
+		n = 16
+	}
+	ingestSem = make(chan struct{}, n)
 }
 
+// runUpdater: builds a global work queue and processes it with a worker pool.
 func runUpdater() {
-	fmt.Println(">>> UNIVERSAL DATA UPDATER <<<")
+	fmt.Println(">>> UNIVERSAL DATA UPDATER (TBV1, SoA, uncompressed) <<<")
 	fmt.Printf("    Target Symbols: %d | MaxThreads: %d\n", len(TargetSymbols), MaxThreads)
 
+	var jobs []dayJob
+	totalPerSymbol := make(map[string]int)
+
+	// Discover missing days per symbol and build job list.
 	for _, sym := range TargetSymbols {
-		updateSymbol(sym)
-	}
-}
+		missing := computeMissingDays(sym)
+		if len(missing) == 0 {
+			fmt.Printf("\n[job] %s: Up to date.\n", sym)
+			continue
+		}
 
-func updateSymbol(sym string) {
-	fmt.Printf("\n[job] Syncing %s... ", sym)
+		first := missing[0].Format("2006-01-02")
+		last := missing[len(missing)-1].Format("2006-01-02")
+		fmt.Printf("\n[job] %s: Queued %d missing days (%s .. %s)\n",
+			sym, len(missing), first, last)
 
-	start, err := time.Parse("2006-01-02", FallbackDt)
-	if err != nil {
-		fmt.Printf("invalid FallbackDt: %v\n", err)
-		return
-	}
-	end := time.Now().UTC().AddDate(0, 0, -1) // Yesterday
-
-	// 1. Identify Missing Days
-	var missingDays []time.Time
-
-	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
-		y, m, day := d.Year(), int(d.Month()), d.Day()
-		dirPath := filepath.Join(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
-		idxPath := filepath.Join(dirPath, "index.quantdev")
-
-		// If index exists and contains this day, skip. Otherwise add to task list.
-		if !isDayIndexed(idxPath, day) {
-			missingDays = append(missingDays, d)
+		totalPerSymbol[sym] = len(missing)
+		for _, d := range missing {
+			jobs = append(jobs, dayJob{Symbol: sym, Day: d})
 		}
 	}
 
-	if len(missingDays) == 0 {
-		fmt.Println("Up to date.")
+	if len(jobs) == 0 {
+		fmt.Println("\nAll symbols up to date.")
 		return
 	}
-	fmt.Printf("Downloading %d missing days.\n", len(missingDays))
 
-	// 2. Worker Pool
-	jobs := make(chan time.Time, len(missingDays))
-	results := make(chan string, len(missingDays))
+	// More workers than CPU cores for I/O-bound work, but with an upper cap.
+	workers := MaxThreads * 2
+	if workers < 4 {
+		workers = 4
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	if workers > 64 {
+		workers = 64
+	}
+
+	jobCh := make(chan dayJob, workers)
+	resultCh := make(chan string, len(jobs))
+
 	var wg sync.WaitGroup
-
-	for i := 0; i < MaxThreads; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for d := range jobs {
-				results <- processDay(sym, d)
+			for j := range jobCh {
+				// Network + disk I/O can fan out with the worker pool.
+				// Heavy ingest is throttled in streamZipToTradeBlob via ingestSem.
+				res := processDay(j.Symbol, j.Day)
+				resultCh <- fmt.Sprintf("%s %s", j.Symbol, res)
 			}
 		}()
 	}
 
-	for _, d := range missingDays {
-		jobs <- d
-	}
-	close(jobs)
-	wg.Wait()
-	close(results)
+	// Feed jobs.
+	go func() {
+		for _, j := range jobs {
+			jobCh <- j
+		}
+		close(jobCh)
+	}()
 
-	// 3. Stats
-	stats := make(map[string]int)
-	for r := range results {
-		parts := strings.SplitN(r, " ", 2)
-		key := parts[0]
-		stats[key]++
-		if strings.HasPrefix(key, "error") {
+	// Close resultCh when workers finish.
+	go func() {
+		wg.Wait()
+		close(resultCh)
+	}()
+
+	// Aggregation + progress reporting.
+	statsPerSymbol := make(map[string]map[string]int)
+	donePerSymbol := make(map[string]int)
+
+	totalJobs := len(jobs)
+	processed := 0
+
+	for r := range resultCh {
+		processed++
+
+		parts := strings.SplitN(r, " ", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		sym := parts[0]
+		status := parts[1]
+
+		if _, ok := statsPerSymbol[sym]; !ok {
+			statsPerSymbol[sym] = make(map[string]int)
+		}
+		statsPerSymbol[sym][status]++
+		donePerSymbol[sym]++
+
+		if strings.HasPrefix(status, "error") {
 			fmt.Printf("      ! %s\n", r)
 		}
+
+		// Per-symbol progress.
+		if mod := donePerSymbol[sym] % 50; mod == 0 || donePerSymbol[sym] == totalPerSymbol[sym] {
+			fmt.Printf("  [%s] %4d/%4d days done (last=%s)\n",
+				sym, donePerSymbol[sym], totalPerSymbol[sym], status)
+		}
+
+		// Global progress.
+		if mod := processed % 100; mod == 0 || processed == totalJobs {
+			fmt.Printf("  [all] %d/%d days processed\n", processed, totalJobs)
+		}
 	}
-	fmt.Printf("      Result: %v\n", stats)
+
+	fmt.Println("\nSummary:")
+	for _, sym := range TargetSymbols {
+		if stats, ok := statsPerSymbol[sym]; ok {
+			fmt.Printf("  [%s] %v\n", sym, stats)
+		}
+	}
+}
+
+// computeMissingDays finds all days from last indexed date (or fallback) to yesterday that
+// do not yet exist in the index for the given symbol.
+func computeMissingDays(sym string) []time.Time {
+	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if last, ok := latestIndexedDate(sym); ok {
+		start = last.AddDate(0, 0, 1)
+	}
+	fallbackStart, err := time.Parse("2006-01-02", FallbackDt)
+	if err == nil && start.Before(fallbackStart) {
+		start = fallbackStart
+	}
+	end := time.Now().UTC().AddDate(0, 0, -1)
+
+	if start.After(end) {
+		return nil
+	}
+
+	// Pre-size slice for typical long ranges to avoid repeated growth.
+	days := int(end.Sub(start)/(24*time.Hour)) + 1
+	if days < 0 {
+		days = 0
+	}
+	missingDays := make([]time.Time, 0, days)
+
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		y, m, day := d.Year(), int(d.Month()), d.Day()
+		dirPath := CanonicalPath(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
+		idxPath := CanonicalPath(dirPath, "index.quantdev")
+
+		if !isDayIndexed(idxPath, day) {
+			missingDays = append(missingDays, d)
+		}
+	}
+	return missingDays
+}
+
+// latestIndexedDate finds the latest (year, month, day) with data for a symbol.
+func latestIndexedDate(sym string) (time.Time, bool) {
+	root := CanonicalPath(BaseDir, sym)
+	years, err := os.ReadDir(root)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	var ys []int
+	for _, e := range years {
+		if !e.IsDir() {
+			continue
+		}
+		var y int
+		if _, err := fmt.Sscanf(strings.TrimSpace(e.Name()), "%d", &y); err == nil {
+			ys = append(ys, y)
+		}
+	}
+	if len(ys) == 0 {
+		return time.Time{}, false
+	}
+	sort.Ints(ys)
+
+	for yi := len(ys) - 1; yi >= 0; yi-- {
+		y := ys[yi]
+		yPath := CanonicalPath(root, fmt.Sprintf("%04d", y))
+		months, err := os.ReadDir(yPath)
+		if err != nil {
+			// Treat unreadable year directory as having no data.
+			continue
+		}
+
+		var ms []int
+		for _, mEntry := range months {
+			if !mEntry.IsDir() {
+				continue
+			}
+			var m int
+			if _, err := fmt.Sscanf(strings.TrimSpace(mEntry.Name()), "%d", &m); err == nil {
+				ms = append(ms, m)
+			}
+		}
+		if len(ms) == 0 {
+			continue
+		}
+		sort.Ints(ms)
+
+		for mi := len(ms) - 1; mi >= 0; mi-- {
+			m := ms[mi]
+			dirPath := CanonicalPath(yPath, fmt.Sprintf("%02d", m))
+			idxPath := CanonicalPath(dirPath, "index.quantdev")
+
+			day, ok := maxDayInIndex(idxPath)
+			if ok {
+				return time.Date(y, time.Month(m), day, 0, 0, 0, 0, time.UTC), true
+			}
+		}
+	}
+	return time.Time{}, false
+}
+
+func maxDayInIndex(idxPath string) (int, bool) {
+	f, err := os.Open(idxPath)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return 0, false
+	}
+	if string(hdr[0:4]) != IdxMagic {
+		return 0, false
+	}
+	count := binary.LittleEndian.Uint64(hdr[8:16])
+
+	var row [26]byte
+	maxDay := 0
+	for i := uint64(0); i < count; i++ {
+		if _, err := io.ReadFull(f, row[:]); err != nil {
+			break
+		}
+		d := int(binary.LittleEndian.Uint16(row[0:2]))
+		if d > maxDay {
+			maxDay = d
+		}
+	}
+	if maxDay == 0 {
+		return 0, false
+	}
+	return maxDay, true
 }
 
 func processDay(sym string, d time.Time) string {
 	y, m, day := d.Year(), int(d.Month()), d.Day()
 	dateStr := d.Format("2006-01-02")
 
-	dirPath := filepath.Join(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
-	idxPath := filepath.Join(dirPath, "index.quantdev")
-	dataPath := filepath.Join(dirPath, "data.quantdev")
+	dirPath := CanonicalPath(BaseDir, sym, fmt.Sprintf("%04d", y), fmt.Sprintf("%02d", m))
+	idxPath := CanonicalPath(dirPath, "index.quantdev")
+	dataPath := CanonicalPath(dirPath, "data.quantdev")
 
-	// First, check index without holding the lock to avoid unnecessary contention.
-	if isDayIndexed(idxPath, day) {
-		return "skip " + dateStr
-	}
-
-	// 1. Download ZIP
 	url := fmt.Sprintf("https://%s/%s/daily/%s/%s/%s-%s-%s.zip",
 		HostData, S3Prefix, DataSet, sym, sym, DataSet, dateStr)
 
 	zipBytes, err := download(url)
 	if err != nil {
-		if err.Error() == "404" {
+		if errors.Is(err, errNotFound) {
 			return "missing_on_exchange " + dateStr
 		}
 		return fmt.Sprintf("error_dl %s %v", dateStr, err)
 	}
 
-	// 2. Parse CSV -> GNC Blob
 	bufs := ingestBufferPool.Get().(*IngestBuffers)
 	bufs.Reset()
 	defer ingestBufferPool.Put(bufs)
 
-	gncBlob, count, err := streamZipToGNCBlob(zipBytes, bufs)
+	blob, count, err := streamZipToTradeBlob(zipBytes, bufs)
 	if err != nil {
 		return fmt.Sprintf("error_parse %s %v", dateStr, err)
 	}
@@ -535,15 +857,13 @@ func processDay(sym string, d time.Time) string {
 		return "empty " + dateStr
 	}
 
-	sum := sha256.Sum256(gncBlob)
+	sum := sha256.Sum256(blob)
 	cSum := binary.LittleEndian.Uint64(sum[:8])
 
-	// 3. Append to File (Thread Safe per-dir)
-	mu := getDirLock(dirPath)
+	mu := GetDirLock(dirPath)
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Re-check index inside lock to avoid races.
 	if isDayIndexed(idxPath, day) {
 		return "skip_race " + dateStr
 	}
@@ -554,25 +874,29 @@ func processDay(sym string, d time.Time) string {
 
 	fData, err := os.OpenFile(dataPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
-		return "error_io " + dateStr
+		return "error_io_data " + dateStr
 	}
 
 	stat, err := fData.Stat()
 	if err != nil {
-		fData.Close()
+		_ = fData.Close()
 		return "error_stat " + dateStr
 	}
 	offset := stat.Size()
 
-	if _, err := fData.Write(gncBlob); err != nil {
-		fData.Close()
+	if _, err := fData.Write(blob); err != nil {
+		_ = fData.Close()
 		return "error_write " + dateStr
+	}
+	if err := fData.Sync(); err != nil {
+		_ = fData.Close()
+		return "error_sync " + dateStr
 	}
 	if err := fData.Close(); err != nil {
 		return "error_close " + dateStr
 	}
 
-	if err := appendToIndex(idxPath, day, offset, len(gncBlob), cSum); err != nil {
+	if err := appendToIndex(idxPath, day, offset, len(blob), cSum); err != nil {
 		return "error_idx " + dateStr
 	}
 
@@ -585,24 +909,24 @@ func download(url string) ([]byte, error) {
 		resp, err := httpClient.Get(url)
 		if err != nil {
 			lastErr = err
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			resp.Body.Close()
-			return nil, fmt.Errorf("404")
+			return nil, errNotFound
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("status %d", resp.StatusCode)
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
 		data, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
 		return data, nil
@@ -613,92 +937,129 @@ func download(url string) ([]byte, error) {
 	return nil, lastErr
 }
 
-// Temporary struct for iterator exchange.
-// Since GOGC=200 and Green Tea is active, these small structs are cheap.
+// TradeRow reflects the raw Binance USDⓈ-M futures aggTrades CSV row.
+//
+// Header example:
+//
+//	agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker
+//
+// Columns (index -> field):
+//
+//	0: agg_trade_id     (uint64)
+//	1: price            (decimal string -> scaled to 1e-8)
+//	2: quantity         (decimal string -> scaled to 1e-8, abs)
+//	3: first_trade_id   (uint64)
+//	4: last_trade_id    (uint64)
+//	5: transact_time    (int64, ms since epoch)
+//	6: is_buyer_maker   ("true"/"false")
 type TradeRow struct {
-	Price        int64
-	Qty          uint64
+	AggID        uint64
+	Price        float64
+	Qty          float64
+	FirstID      uint64
+	LastID       uint64
 	Time         int64
 	IsBuyerMaker bool
-	MatchCount   uint16
 }
 
-func streamZipToGNCBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, error) {
+// streamZipToTradeBlob parses the first CSV in the ZIP and converts rows into a TBV1 blob.
+func streamZipToTradeBlob(zipData []byte, bufs *IngestBuffers) ([]byte, uint64, error) {
+	// Throttle heavy ingest work (ZIP decode + CSV parse + SoA encode).
+	ingestSem <- struct{}{}
+	defer func() { <-ingestSem }()
+
 	r, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
 		return nil, 0, err
 	}
 
+	csvSeen := false
+
 	for _, f := range r.File {
 		if !strings.HasSuffix(f.Name, ".csv") {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			continue
+		if csvSeen {
+			return nil, 0, fmt.Errorf("multiple CSV files in archive")
+		}
+		csvSeen = true
+
+		// Heuristic: estimate rows from uncompressed size to pre-grow buffers.
+		if f.UncompressedSize64 > 0 {
+			estRows := int(f.UncompressedSize64 / 50)
+			if estRows < 1024 {
+				estRows = 1024
+			}
+			bufs.EnsureCap(estRows)
 		}
 
-		// Consuming the iterator here:
+		rc, err := f.Open()
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rc.Close()
+
 		count := 0
 		for row, err := range iterCSVTrades(rc) {
 			if err != nil {
-				// We now have the option to handle errors explicitly.
-				// For this pipeline, we treat format errors as fatal for the day
-				// to ensure data integrity.
-				rc.Close()
 				return nil, 0, err
 			}
-
-			bufs.Ps = append(bufs.Ps, row.Price)
-			bufs.Qs = append(bufs.Qs, row.Qty)
-			bufs.Ts = append(bufs.Ts, row.Time)
-			bufs.Buys = append(bufs.Buys, !row.IsBuyerMaker)
-			bufs.Ms = append(bufs.Ms, row.MatchCount)
+			bufs.AggIDs = append(bufs.AggIDs, row.AggID)
+			bufs.Prices = append(bufs.Prices, row.Price)
+			bufs.Qtys = append(bufs.Qtys, row.Qty)
+			bufs.FirstTradeID = append(bufs.FirstTradeID, row.FirstID)
+			bufs.LastTradeID = append(bufs.LastTradeID, row.LastID)
+			bufs.Times = append(bufs.Times, row.Time)
+			bufs.BuyerMaker = append(bufs.BuyerMaker, row.IsBuyerMaker)
 			count++
 		}
-
-		rc.Close()
-		return encodeGNC(bufs, count)
+		blob, err := encodeTradeBlock(bufs, count)
+		if err != nil {
+			return nil, 0, err
+		}
+		return blob, uint64(count), nil
 	}
-	return nil, 0, fmt.Errorf("no_csv")
+	if !csvSeen {
+		return nil, 0, fmt.Errorf("no_csv")
+	}
+	return nil, 0, fmt.Errorf("unreachable")
 }
 
-// iterCSVTrades yields parsed rows or errors.
-// Uses bufio.Scanner internally for SIMD-friendly line splitting.
+// iterCSVTrades streams TradeRow + error from a CSV reader.
 func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 	return func(yield func(TradeRow, error) bool) {
 		scanner := bufio.NewScanner(r)
+		// 1 MiB initial buffer, but allow lines up to 10 MiB (crazy burst days).
 		buf := make([]byte, 0, 1024*1024)
 		scanner.Buffer(buf, 10*1024*1024)
 
 		firstLine := true
+		const scalar = 1e-8 // cheaper than dividing by 100_000_000.0
 
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			line = bytes.TrimSpace(line)
 			if len(line) == 0 {
 				continue
 			}
+
 			if firstLine {
 				firstLine = false
-				// Skip header if present (starts with non-digit)
+				// Header starts with 'a' from "agg_trade_id", so if first char
+				// is not a digit, treat it as header and skip.
 				if line[0] < '0' || line[0] > '9' {
 					continue
 				}
 			}
 
-			// Structural validation
+			// Futures (UM) aggTrades: 7 columns => 6 commas.
 			if bytes.Count(line, []byte{','}) < 6 {
-				if !yield(TradeRow{}, fmt.Errorf("malformed line: missing columns")) {
-					return
-				}
 				continue
 			}
 
 			var row TradeRow
 			start, col := 0, 0
-			var firstID, lastID int64
 
-			// Parse fields
 			for col < 7 && start <= len(line) {
 				idx := bytes.IndexByte(line[start:], ',')
 				var field []byte
@@ -711,21 +1072,32 @@ func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 				}
 
 				switch col {
-				case 1: // price
-					row.Price = fastParseFixed(field)
-				case 2: // quantity
+				case 0:
+					row.AggID = uint64(fastParseInt(field))
+
+				case 1:
+					// price (string) -> fixed-point int -> float64 * 1e-8
+					row.Price = float64(fastParseFixed(field)) * scalar
+
+				case 2:
+					// quantity; normalize sign and scale
 					rawQ := fastParseFixed(field)
 					if rawQ < 0 {
 						rawQ = -rawQ
 					}
-					row.Qty = uint64(rawQ)
-				case 3: // first_trade_id
-					firstID = fastParseInt(field)
-				case 4: // last_trade_id
-					lastID = fastParseInt(field)
-				case 5: // transact_time
+					row.Qty = float64(rawQ) * scalar
+
+				case 3:
+					row.FirstID = uint64(fastParseInt(field))
+
+				case 4:
+					row.LastID = uint64(fastParseInt(field))
+
+				case 5:
 					row.Time = fastParseInt(field)
-				case 6: // is_buyer_maker
+
+				case 6:
+					// "true"/"false" – only 't' / 'T' counts as true.
 					if len(field) > 0 {
 						c := field[0]
 						if c == 't' || c == 'T' {
@@ -733,31 +1105,22 @@ func iterCSVTrades(r io.Reader) iter.Seq2[TradeRow, error] {
 						}
 					}
 				}
+
 				col++
 			}
-
-			matches := int64(1)
-			if lastID >= firstID {
-				matches = lastID - firstID + 1
-			}
-			if matches > 65535 {
-				matches = 65535
-			}
-			row.MatchCount = uint16(matches)
 
 			if !yield(row, nil) {
 				return
 			}
 		}
-
 		if err := scanner.Err(); err != nil {
 			yield(TradeRow{}, err)
 		}
 	}
 }
 
-// fastParseFixed parses a decimal string into 1e8 fixed-point int64.
-// It truncates beyond 8 decimal places and supports an optional leading '-'.
+// SIMD-friendly parsers.
+
 func fastParseFixed(b []byte) int64 {
 	var num int64
 	var dec int
@@ -822,10 +1185,7 @@ func isDayIndexed(idxPath string, day int) bool {
 		return false
 	}
 	defer f.Close()
-	return checkIndex(f, day)
-}
 
-func checkIndex(f *os.File, day int) bool {
 	var hdr [16]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return false
@@ -833,16 +1193,12 @@ func checkIndex(f *os.File, day int) bool {
 	if string(hdr[0:4]) != IdxMagic {
 		return false
 	}
-	version := binary.LittleEndian.Uint32(hdr[4:8])
-	if version != IdxVersion {
-		return false
-	}
-
 	count := binary.LittleEndian.Uint64(hdr[8:16])
+
 	var row [26]byte
 	for i := uint64(0); i < count; i++ {
 		if _, err := io.ReadFull(f, row[:]); err != nil {
-			return false
+			break
 		}
 		if int(binary.LittleEndian.Uint16(row[0:2])) == day {
 			return true
@@ -863,26 +1219,23 @@ func appendToIndex(idxPath string, day int, offset int64, length int, csum uint6
 		return err
 	}
 
+	var count uint64
 	if stat.Size() == 0 {
 		var hdr [16]byte
 		copy(hdr[0:], IdxMagic)
 		binary.LittleEndian.PutUint32(hdr[4:], IdxVersion)
-		// count starts at 0, hdr[8:16] already zeroed
 		if _, err := f.Write(hdr[:]); err != nil {
+			return err
+		}
+	} else {
+		if _, err := f.Seek(8, io.SeekStart); err != nil {
+			return err
+		}
+		if err := binary.Read(f, binary.LittleEndian, &count); err != nil {
 			return err
 		}
 	}
 
-	// Read current count
-	if _, err := f.Seek(8, io.SeekStart); err != nil {
-		return err
-	}
-	var count uint64
-	if err := binary.Read(f, binary.LittleEndian, &count); err != nil {
-		return err
-	}
-
-	// Append row
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return err
 	}
@@ -896,11 +1249,17 @@ func appendToIndex(idxPath string, day int, offset int64, length int, csum uint6
 		return err
 	}
 
-	// Update count
+	if err := f.Sync(); err != nil {
+		return err
+	}
+
 	if _, err := f.Seek(8, io.SeekStart); err != nil {
 		return err
 	}
-	return binary.Write(f, binary.LittleEndian, count+1)
+	if err := binary.Write(f, binary.LittleEndian, count+1); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 ```
 
@@ -912,477 +1271,379 @@ func appendToIndex(idxPath string, day int, offset int64, length int, csum uint6
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"sync"
-	"unique" // Go 1.23+ Interning
 	"unsafe"
 )
 
-// --- Memory Pools (Zero-Allocation Hot Path) ---
+// --- Ingest Buffers (per-day, before we encode blob) ---
 
 type IngestBuffers struct {
-	Ts, Ps []int64
-	Qs     []uint64
-	Ms     []uint16
-	Buys   []bool
-	// Scratch buffers for delta compression
-	TDeltas  []int32
-	PDeltas  []int64
-	QIDs     []uint32
-	SideBits []byte
+	AggIDs       []uint64
+	Prices       []float64
+	Qtys         []float64
+	FirstTradeID []uint64
+	LastTradeID  []uint64
+	Times        []int64
+	BuyerMaker   []bool
 }
 
 var ingestBufferPool = sync.Pool{
 	New: func() any {
-		// Use 1<<20 (approx 1 million) for clearer binary magnitude
-		const c = 1 << 20
+		const c = 1 << 20 // default capacity (~1M rows) for smaller days
 		return &IngestBuffers{
-			Ts:      make([]int64, 0, c),
-			Ps:      make([]int64, 0, c),
-			Qs:      make([]uint64, 0, c),
-			Ms:      make([]uint16, 0, c),
-			Buys:    make([]bool, 0, c),
-			TDeltas: make([]int32, GNCChunkSize),
-			PDeltas: make([]int64, GNCChunkSize),
-			QIDs:    make([]uint32, GNCChunkSize),
-			SideBits: make([]byte,
-				(GNCChunkSize+7)/8),
+			AggIDs:       make([]uint64, 0, c),
+			Prices:       make([]float64, 0, c),
+			Qtys:         make([]float64, 0, c),
+			FirstTradeID: make([]uint64, 0, c),
+			LastTradeID:  make([]uint64, 0, c),
+			Times:        make([]int64, 0, c),
+			BuyerMaker:   make([]bool, 0, c),
 		}
 	},
 }
 
 func (b *IngestBuffers) Reset() {
-	b.Ts = b.Ts[:0]
-	b.Ps = b.Ps[:0]
-	b.Qs = b.Qs[:0]
-	b.Ms = b.Ms[:0]
-	b.Buys = b.Buys[:0]
-	// Scratch arrays are reused as-is; they are always fully overwritten.
+	b.AggIDs = b.AggIDs[:0]
+	b.Prices = b.Prices[:0]
+	b.Qtys = b.Qtys[:0]
+	b.FirstTradeID = b.FirstTradeID[:0]
+	b.LastTradeID = b.LastTradeID[:0]
+	b.Times = b.Times[:0]
+	b.BuyerMaker = b.BuyerMaker[:0]
 }
 
-// DayColumns is the SoA representation of a single day's trades.
-type DayColumns struct {
-	Count int
+// EnsureCap ensures all backing slices have at least capacity n.
+// It discards old backing arrays if they are too small, which is fine because
+// we always call Reset() before reusing a buffer for a new day.
+func (b *IngestBuffers) EnsureCap(n int) {
+	if n <= 0 {
+		return
+	}
 
-	Times   []int64
-	Prices  []float64
-	Qtys    []float64
-	Sides   []int8   // +1 buy, -1 sell
-	Matches []uint16 // number of underlying trades
-
-	// Helpers for inflation
-	ScratchQtyDict      []float64
-	ScratchChunkOffsets []uint32
+	if cap(b.AggIDs) < n {
+		b.AggIDs = make([]uint64, 0, n)
+	}
+	if cap(b.Prices) < n {
+		b.Prices = make([]float64, 0, n)
+	}
+	if cap(b.Qtys) < n {
+		b.Qtys = make([]float64, 0, n)
+	}
+	if cap(b.FirstTradeID) < n {
+		b.FirstTradeID = make([]uint64, 0, n)
+	}
+	if cap(b.LastTradeID) < n {
+		b.LastTradeID = make([]uint64, 0, n)
+	}
+	if cap(b.Times) < n {
+		b.Times = make([]int64, 0, n)
+	}
+	if cap(b.BuyerMaker) < n {
+		b.BuyerMaker = make([]bool, 0, n)
+	}
 }
 
-var DayColumnPool = sync.Pool{
-	New: func() any {
-		return &DayColumns{
-			Times:               make([]int64, 0, 1_500_000),
-			Prices:              make([]float64, 0, 1_500_000),
-			Qtys:                make([]float64, 0, 1_500_000),
-			Sides:               make([]int8, 0, 1_500_000),
-			Matches:             make([]uint16, 0, 1_500_000),
-			ScratchQtyDict:      make([]float64, 0, 4096),
-			ScratchChunkOffsets: make([]uint32, 0, 128),
-		}
-	},
+// --- On-disk SoA header representation ---
+
+type tbHeader struct {
+	Rows     uint64
+	OffAgg   uint32
+	OffPrice uint32
+	OffQty   uint32
+	OffFirst uint32
+	OffLast  uint32
+	OffTime  uint32
+	OffBits  uint32
+	BitWords uint64
 }
 
-func (c *DayColumns) Reset() {
-	c.Count = 0
-	c.Times = c.Times[:0]
-	c.Prices = c.Prices[:0]
-	c.Qtys = c.Qtys[:0]
-	c.Sides = c.Sides[:0]
-	c.Matches = c.Matches[:0]
-	c.ScratchQtyDict = c.ScratchQtyDict[:0]
-	c.ScratchChunkOffsets = c.ScratchChunkOffsets[:0]
-}
-
-// --- Encoding Logic (Compression) ---
-
-func encodeGNC(bufs *IngestBuffers, count int) ([]byte, uint64, error) {
-	if count == 0 {
-		return nil, 0, nil
+// parseTBHeader validates header + bounds and returns layout info.
+func parseTBHeader(hdr []byte, blobLen uint64) (tbHeader, error) {
+	var h tbHeader
+	if len(hdr) < TBHdrSize {
+		return h, fmt.Errorf("header too short")
 	}
-	var buf bytes.Buffer
-	// Heuristic growth to prevent small re-allocations
-	buf.Grow(count * 18)
+	if string(hdr[0:4]) != TBMagic {
+		return h, fmt.Errorf("magic mismatch")
+	}
+	v := binary.LittleEndian.Uint32(hdr[4:8])
+	if v != TBVersion {
+		return h, fmt.Errorf("version mismatch: %d", v)
+	}
 
-	baseTime := bufs.Ts[0]
-	basePrice := bufs.Ps[0]
+	rows := binary.LittleEndian.Uint64(hdr[8:16])
+	if rows == 0 {
+		return h, fmt.Errorf("zero rows")
+	}
+	h.Rows = rows
+	h.OffAgg = binary.LittleEndian.Uint32(hdr[16:20])
+	h.OffPrice = binary.LittleEndian.Uint32(hdr[20:24])
+	h.OffQty = binary.LittleEndian.Uint32(hdr[24:28])
+	h.OffFirst = binary.LittleEndian.Uint32(hdr[28:32])
+	h.OffLast = binary.LittleEndian.Uint32(hdr[32:36])
+	h.OffTime = binary.LittleEndian.Uint32(hdr[36:40])
+	h.OffBits = binary.LittleEndian.Uint32(hdr[40:44])
 
-	// File Header
-	buf.WriteString(GNCMagic)
-	var scratch [8]byte
-	binary.LittleEndian.PutUint32(scratch[:4], uint32(count))
-	buf.Write(scratch[:4])
-	binary.LittleEndian.PutUint64(scratch[:], uint64(baseTime))
-	buf.Write(scratch[:])
-	binary.LittleEndian.PutUint64(scratch[:], uint64(basePrice))
-	buf.Write(scratch[:])
+	if blobLen < uint64(TBHdrSize) {
+		return h, fmt.Errorf("blob too small")
+	}
 
-	// Placeholder for Footer Offset
-	footerPos := buf.Len()
-	buf.Write(make([]byte, 8))
-
-	// OPTIMIZATION: Use unique.Handle for interning keys.
-	// This reduces memory overhead and speeds up map access on Zen 4.
-	qtyDict := make(map[unique.Handle[uint64]]uint32, 4096)
-
-	// OPTIMIZATION: Pre-allocate dictLog to avoid resizing during hot loop
-	dictLog := make([]uint64, 0, 4096)
-
-	var chunkOffsets []uint32
-
-	// Chunk Loop
-	for i := 0; i < count; i += GNCChunkSize {
-		end := i + GNCChunkSize
-		if end > count {
-			end = count
+	offs := []uint32{
+		h.OffAgg, h.OffPrice, h.OffQty,
+		h.OffFirst, h.OffLast, h.OffTime, h.OffBits,
+	}
+	for _, off := range offs {
+		if off < TBHdrSize {
+			return h, fmt.Errorf("offset %d < header size", off)
 		}
-		chunkOffsets = append(chunkOffsets, uint32(buf.Len()))
-		if err := encodeChunk(&buf, bufs, i, end, qtyDict, &dictLog); err != nil {
-			return nil, 0, err
+		// Enforce the intended 64-byte cacheline alignment for all columns.
+		if off%CacheLine != 0 {
+			return h, fmt.Errorf("offset %d not %d-byte aligned", off, CacheLine)
 		}
 	}
 
-	// Footer (Dictionary + Offsets)
-	footerStart := buf.Len()
-	binary.LittleEndian.PutUint32(scratch[:4], uint32(len(dictLog)))
-	buf.Write(scratch[:4])
-	for _, q := range dictLog {
-		binary.LittleEndian.PutUint64(scratch[:], q)
-		buf.Write(scratch[:])
-	}
-	binary.LittleEndian.PutUint32(scratch[:4], uint32(len(chunkOffsets)))
-	buf.Write(scratch[:4])
-	for _, off := range chunkOffsets {
-		binary.LittleEndian.PutUint32(scratch[:4], off)
-		buf.Write(scratch[:4])
-	}
-
-	// Update Footer Offset
-	final := buf.Bytes()
-	binary.LittleEndian.PutUint64(final[footerPos:], uint64(footerStart))
-	return final, uint64(count), nil
-}
-
-func encodeChunk(
-	w *bytes.Buffer,
-	bufs *IngestBuffers,
-	start, end int,
-	dict map[unique.Handle[uint64]]uint32, // Changed to unique.Handle
-	log *[]uint64,
-) error {
-	n := end - start
-	ts := bufs.Ts[start:end]
-	ps := bufs.Ps[start:end]
-	qs := bufs.Qs[start:end]
-	ms := bufs.Ms[start:end]
-	buys := bufs.Buys[start:end]
-
-	tD := bufs.TDeltas[:n]
-	pD := bufs.PDeltas[:n]
-	qIDs := bufs.QIDs[:n]
-	sBits := bufs.SideBits[:(n+7)/8]
-
-	for k := range sBits {
-		sBits[k] = 0
-	}
-
-	chunkBaseT := ts[0]
-	chunkBaseP := ps[0]
-	var lastT, lastP int64 = chunkBaseT, chunkBaseP
-
-	tD[0], pD[0] = 0, 0
-
-	// Helper closure using unique.Make
-	getQtyID := func(q uint64) uint32 {
-		h := unique.Make(q)
-		if id, ok := dict[h]; ok {
-			return id
+	validateCol := func(off uint32, elemSize uint64) error {
+		end := uint64(off) + rows*elemSize
+		if end > blobLen {
+			return fmt.Errorf("column out of range (off=%d)", off)
 		}
-		id := uint32(len(*log))
-		dict[h] = id
-		*log = append(*log, q)
-		return id
-	}
-
-	qIDs[0] = getQtyID(qs[0])
-	if buys[0] {
-		sBits[0] |= 1
-	}
-
-	for i := 1; i < n; i++ {
-		dt := ts[i] - lastT
-		dp := ps[i] - lastP
-		if dt > 2147483647 || dt < -2147483648 {
-			return fmt.Errorf("time delta overflow")
-		}
-		tD[i] = int32(dt)
-		lastT = ts[i]
-		pD[i] = dp
-		lastP = ps[i]
-		qIDs[i] = getQtyID(qs[i])
-		if buys[i] {
-			sBits[i/8] |= (1 << (i % 8))
-		}
-	}
-
-	// Chunk Header
-	var chHead [18]byte
-	binary.LittleEndian.PutUint16(chHead[0:], uint16(n))
-	binary.LittleEndian.PutUint64(chHead[2:], uint64(chunkBaseT))
-	binary.LittleEndian.PutUint64(chHead[10:], uint64(chunkBaseP))
-	w.Write(chHead[:])
-
-	// Write Compressed Vectors
-	w.Write(unsafeBytes(tD))
-	w.Write(unsafeBytes(pD))
-	w.Write(unsafeBytes(qIDs))
-	w.Write(unsafeBytes(ms))
-	w.Write(sBits)
-
-	return nil
-}
-
-// --- Inflation (Decompression / Structural Verification) ---
-
-func inflateGNCToColumns(rawBlob []byte, cols *DayColumns) (int, bool) {
-	// ----- 1. Header checks -----
-	if len(rawBlob) < 32 {
-		return 0, false
-	}
-	if string(rawBlob[0:4]) != GNCMagic {
-		return 0, false
-	}
-
-	totalRows := int(binary.LittleEndian.Uint32(rawBlob[4:8]))
-	if totalRows < 0 {
-		return 0, false
-	}
-
-	footerOffset := binary.LittleEndian.Uint64(rawBlob[24:32])
-	if footerOffset < 32 || footerOffset > uint64(len(rawBlob)) {
-		return 0, false
-	}
-
-	footer := rawBlob[footerOffset:]
-	if len(footer) < 8 {
-		// Need at least dictLen (4) + chunkCount (4)
-		return 0, false
-	}
-
-	// ----- 2. Dictionary & chunk offsets -----
-	dictLen := binary.LittleEndian.Uint32(footer[0:4])
-	pos := uint64(4)
-
-	// Check dictionary region
-	dictBytes := uint64(dictLen) * 8
-	if pos+dictBytes+4 > uint64(len(footer)) {
-		// +4 for chunkCount
-		return 0, false
-	}
-
-	// Ensure ScratchQtyDict capacity
-	if cap(cols.ScratchQtyDict) < int(dictLen) {
-		cols.ScratchQtyDict = make([]float64, 0, int(dictLen))
-	}
-	qtyDict := cols.ScratchQtyDict[:dictLen]
-
-	// Parse dictionary
-	for i := uint32(0); i < dictLen; i++ {
-		start := pos + uint64(i)*8
-		qRaw := binary.LittleEndian.Uint64(footer[start : start+8])
-		qtyDict[i] = float64(qRaw) / QtScale
-	}
-	pos += dictBytes
-
-	// chunkCount
-	if pos+4 > uint64(len(footer)) {
-		return 0, false
-	}
-	chunkCount := binary.LittleEndian.Uint32(footer[pos : pos+4])
-	pos += 4
-
-	// chunkOffsets array
-	offsetBytes := uint64(chunkCount) * 4
-	if pos+offsetBytes > uint64(len(footer)) {
-		return 0, false
-	}
-
-	if cap(cols.ScratchChunkOffsets) < int(chunkCount) {
-		cols.ScratchChunkOffsets = make([]uint32, 0, int(chunkCount))
-	}
-	chunkOffsets := cols.ScratchChunkOffsets[:chunkCount]
-
-	for i := uint32(0); i < chunkCount; i++ {
-		start := pos + uint64(i)*4
-		off := binary.LittleEndian.Uint32(footer[start : start+4])
-		chunkOffsets[i] = off
-	}
-
-	if chunkCount == 0 {
-		if totalRows != 0 {
-			return 0, false
-		}
-		cols.Reset()
-		return 0, true
-	}
-
-	// ----- 3. Validate chunk offsets & compute total rows from chunks -----
-	var rowsSeen int
-	prevOff := uint32(0)
-	for i := uint32(0); i < chunkCount; i++ {
-		off := chunkOffsets[i]
-
-		// Must be within [32, footerOffset)
-		if off < 32 || uint64(off) >= footerOffset {
-			return 0, false
-		}
-		if i > 0 && off <= prevOff {
-			// Must be strictly increasing
-			return 0, false
-		}
-		prevOff = off
-
-		// Each chunk must have at least 2 bytes for n
-		if uint64(off)+2 > footerOffset {
-			return 0, false
-		}
-		n := int(binary.LittleEndian.Uint16(rawBlob[off : off+2]))
-		if n <= 0 {
-			return 0, false
-		}
-		rowsSeen += n
-		if rowsSeen > totalRows {
-			return 0, false
-		}
-	}
-
-	if rowsSeen != totalRows {
-		return 0, false
-	}
-
-	// ----- 4. Allocate DayColumns capacity -----
-	if cap(cols.Times) < totalRows {
-		cols.Times = make([]int64, totalRows)
-		cols.Prices = make([]float64, totalRows)
-		cols.Qtys = make([]float64, totalRows)
-		cols.Sides = make([]int8, totalRows)
-		cols.Matches = make([]uint16, totalRows)
-	}
-	cols.Times = cols.Times[:totalRows]
-	cols.Prices = cols.Prices[:totalRows]
-	cols.Qtys = cols.Qtys[:totalRows]
-	cols.Sides = cols.Sides[:totalRows]
-	cols.Matches = cols.Matches[:totalRows]
-
-	// ----- 5. Decode each chunk with strict bounds -----
-	const chunkHeaderSize = 18
-	writePtr := 0
-
-	for i := int(uint32(0)); i < int(chunkCount); i++ {
-		startOff := int(chunkOffsets[i])
-		endOff := int(footerOffset)
-		if i+1 < int(chunkCount) {
-			next := int(chunkOffsets[i+1])
-			if next <= startOff {
-				return 0, false
-			}
-			if next < endOff {
-				endOff = next
-			}
-		}
-		if startOff < 0 || endOff > len(rawBlob) || startOff+chunkHeaderSize > endOff {
-			return 0, false
-		}
-
-		chunk := rawBlob[startOff:endOff]
-		n := int(binary.LittleEndian.Uint16(chunk[0:2]))
-		if n <= 0 {
-			return 0, false
-		}
-
-		// Base values
-		lastT := int64(binary.LittleEndian.Uint64(chunk[2:10]))
-		lastP := int64(binary.LittleEndian.Uint64(chunk[10:18]))
-
-		// Vector offsets (relative to chunk start)
-		pTime := chunkHeaderSize
-		pPrice := pTime + n*4
-		pQty := pPrice + n*8
-		pMatches := pQty + n*4
-		pSide := pMatches + n*2
-		sideBytesLen := (n + 7) / 8
-
-		needLen := pSide + sideBytesLen
-		if needLen > len(chunk) {
-			return 0, false
-		}
-
-		// Zero-copy views into the chunk
-		tDeltas := unsafe.Slice((*int32)(unsafe.Pointer(&chunk[pTime])), n)
-		pDeltas := unsafe.Slice((*int64)(unsafe.Pointer(&chunk[pPrice])), n)
-		qIDs := unsafe.Slice((*uint32)(unsafe.Pointer(&chunk[pQty])), n)
-		ms := unsafe.Slice((*uint16)(unsafe.Pointer(&chunk[pMatches])), n)
-		sideBytes := chunk[pSide : pSide+sideBytesLen]
-
-		// Decode rows
-		for j := 0; j < n; j++ {
-			lastT += int64(tDeltas[j])
-			lastP += pDeltas[j]
-
-			idx := writePtr + j
-			cols.Times[idx] = lastT
-			cols.Prices[idx] = float64(lastP) / PxScale
-
-			qID := qIDs[j]
-			if int(qID) < len(qtyDict) {
-				cols.Qtys[idx] = qtyDict[qID]
-			} else {
-				cols.Qtys[idx] = 0
-			}
-
-			bit := (sideBytes[j/8] >> (j % 8)) & 1
-			if bit == 1 {
-				cols.Sides[idx] = +1
-			} else {
-				cols.Sides[idx] = -1
-			}
-
-			cols.Matches[idx] = ms[j]
-		}
-
-		writePtr += n
-	}
-
-	if writePtr != totalRows {
-		return 0, false
-	}
-
-	cols.Count = totalRows
-	return totalRows, true
-}
-
-// --- Helpers ---
-
-func unsafeBytes[T any](s []T) []byte {
-	if len(s) == 0 {
 		return nil
 	}
-	return unsafe.Slice(
-		(*byte)(unsafe.Pointer(unsafe.SliceData(s))),
-		len(s)*int(unsafe.Sizeof(*new(T))),
-	)
+
+	if err := validateCol(h.OffAgg, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffPrice, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffQty, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffFirst, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffLast, 8); err != nil {
+		return h, err
+	}
+	if err := validateCol(h.OffTime, 8); err != nil {
+		return h, err
+	}
+
+	bitWords := (rows + 63) / 64
+	if bitWords == 0 {
+		return h, fmt.Errorf("invalid bitWords")
+	}
+	bitsEnd := uint64(h.OffBits) + bitWords*8
+	if bitsEnd > blobLen {
+		return h, fmt.Errorf("bitset out of range")
+	}
+	h.BitWords = bitWords
+	return h, nil
+}
+
+// lightTBHeaderCheck is used by checker.go: read header + trust row count.
+func lightTBHeaderCheck(hdr []byte, blobLen uint64) (rows uint32, ok bool) {
+	h, err := parseTBHeader(hdr, blobLen)
+	if err != nil {
+		return 0, false
+	}
+	// Ensure the row count fits in uint32 so we can return rows as uint32 safely.
+	const maxUint32 = ^uint32(0)
+	if h.Rows > uint64(maxUint32) {
+		return 0, false
+	}
+	return uint32(h.Rows), true
+}
+
+// --- TradeBlock: zero-copy view over a blob ---
+
+type TradeBlock struct {
+	Count int
+
+	AggTradeIDs   []uint64
+	Prices        []float64
+	Quantities    []float64
+	FirstTradeIDs []uint64
+	LastTradeIDs  []uint64
+	Times         []int64
+
+	BuyerBits []uint64
+}
+
+// mapTradeBlock creates a view over raw blob without extra allocations.
+//
+// The returned TradeBlock's slices alias the backing array of raw. The caller
+// must ensure that raw remains alive and valid (e.g., not unmapped) for at
+// least as long as the TradeBlock is in use.
+func mapTradeBlock(raw []byte) (*TradeBlock, error) {
+	h, err := parseTBHeader(raw, uint64(len(raw)))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < TBHdrSize {
+		return nil, fmt.Errorf("short blob")
+	}
+
+	count := int(h.Rows)
+	if count < 0 {
+		return nil, fmt.Errorf("negative count")
+	}
+
+	tb := &TradeBlock{Count: count}
+	base := unsafe.Pointer(&raw[0])
+
+	tb.AggTradeIDs = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffAgg))), count)
+	tb.Prices = unsafe.Slice((*float64)(unsafe.Add(base, uintptr(h.OffPrice))), count)
+	tb.Quantities = unsafe.Slice((*float64)(unsafe.Add(base, uintptr(h.OffQty))), count)
+	tb.FirstTradeIDs = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffFirst))), count)
+	tb.LastTradeIDs = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffLast))), count)
+	tb.Times = unsafe.Slice((*int64)(unsafe.Add(base, uintptr(h.OffTime))), count)
+	tb.BuyerBits = unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(h.OffBits))), int(h.BitWords))
+
+	return tb, nil
+}
+
+// IsBuyerMaker checks the boolean bitset efficiently.
+func (tb *TradeBlock) IsBuyerMaker(i int) bool {
+	if i < 0 || i >= tb.Count {
+		return false
+	}
+	wordIdx := i / 64
+	bitIdx := i % 64
+	return (tb.BuyerBits[wordIdx] & (1 << bitIdx)) != 0
+}
+
+// --- Encoding: from IngestBuffers -> SoA blob ---
+
+func align64(off int) int {
+	return (off + CacheLine - 1) &^ (CacheLine - 1)
+}
+
+// encodeTradeBlock converts a day's IngestBuffers into one TBV1 blob.
+// count is the number of valid entries in bufs.
+func encodeTradeBlock(bufs *IngestBuffers, count int) ([]byte, error) {
+	if count == 0 {
+		return nil, nil
+	}
+
+	u64Size := count * 8
+	f64Size := count * 8
+	bitWords := (count + 63) / 64
+	bitsetSize := bitWords * 8
+
+	offAgg := align64(TBHdrSize)
+	offPrice := align64(offAgg + u64Size)
+	offQty := align64(offPrice + f64Size)
+	offFirst := align64(offQty + f64Size)
+	offLast := align64(offFirst + u64Size)
+	offTime := align64(offLast + u64Size)
+	offBits := align64(offTime + u64Size)
+
+	total := offBits + bitsetSize
+	totalAligned := align64(total)
+
+	blob := make([]byte, totalAligned)
+
+	// Header
+	hdr := blob[:TBHdrSize]
+	copy(hdr[0:4], TBMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], TBVersion)
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(count))
+	binary.LittleEndian.PutUint32(hdr[16:20], uint32(offAgg))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(offPrice))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(offQty))
+	binary.LittleEndian.PutUint32(hdr[28:32], uint32(offFirst))
+	binary.LittleEndian.PutUint32(hdr[32:36], uint32(offLast))
+	binary.LittleEndian.PutUint32(hdr[36:40], uint32(offTime))
+	binary.LittleEndian.PutUint32(hdr[40:44], uint32(offBits))
+
+	// Column views
+	base := unsafe.Pointer(&blob[0])
+
+	aggSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offAgg))), count)
+	priceSlice := unsafe.Slice((*float64)(unsafe.Add(base, uintptr(offPrice))), count)
+	qtySlice := unsafe.Slice((*float64)(unsafe.Add(base, uintptr(offQty))), count)
+	firstSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offFirst))), count)
+	lastSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offLast))), count)
+	timeSlice := unsafe.Slice((*int64)(unsafe.Add(base, uintptr(offTime))), count)
+	bitWordsSlice := unsafe.Slice((*uint64)(unsafe.Add(base, uintptr(offBits))), bitWords)
+
+	copy(aggSlice, bufs.AggIDs[:count])
+	copy(priceSlice, bufs.Prices[:count])
+	copy(qtySlice, bufs.Qtys[:count])
+	copy(firstSlice, bufs.FirstTradeID[:count])
+	copy(lastSlice, bufs.LastTradeID[:count])
+	copy(timeSlice, bufs.Times[:count])
+
+	for i := 0; i < count; i++ {
+		if bufs.BuyerMaker[i] {
+			wordIdx := i / 64
+			bitIdx := i % 64
+			bitWordsSlice[wordIdx] |= (1 << bitIdx)
+		}
+	}
+
+	return blob, nil
 }
 ```
 
 // --- End File: gnc.go ---
+
+// --- File: lock.go ---
+
+```go
+package main
+
+import (
+	"runtime"
+	"strings"
+	"sync"
+	"weak" // Go 1.24+ Weak Pointers
+)
+
+// dirLockRegistry manages per-directory mutexes.
+// It uses weak pointers so locks for inactive directories can be GC'd.
+//
+// NOTE: These locks are per-process only. They prevent concurrent writers
+// within a single process from racing on the same directory, but they do NOT
+// coordinate multiple OS processes.
+var dirLockRegistry = struct {
+	mu sync.Mutex
+	m  map[string]weak.Pointer[sync.Mutex]
+}{
+	m: make(map[string]weak.Pointer[sync.Mutex]),
+}
+
+// GetDirLock returns a mutex for the given directory path.
+//
+// Paths are canonicalized; on Windows they are also lowercased so that
+// different spellings of the same directory resolve to the same lock.
+func GetDirLock(path string) *sync.Mutex {
+	path = CanonicalPath(path)
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+
+	dirLockRegistry.mu.Lock()
+	defer dirLockRegistry.mu.Unlock()
+
+	if wp, ok := dirLockRegistry.m[path]; ok {
+		if mu := wp.Value(); mu != nil {
+			return mu
+		}
+		// GC reclaimed it; remove stale entry.
+		delete(dirLockRegistry.m, path)
+	}
+
+	mu := &sync.Mutex{}
+	dirLockRegistry.m[path] = weak.Make(mu)
+	return mu
+}
+```
+
+// --- End File: lock.go ---
 
 // --- File: main.go ---
 
@@ -1407,23 +1668,29 @@ func main() {
 
 	switch cmd {
 	case "update":
+		// Download missing days for all symbols.
 		runUpdater()
 	case "check":
+		// Verify integrity of existing data.
 		runCheck()
+	case "help", "-h", "--help":
+		printHelp()
 	default:
 		fmt.Printf("Unknown command: %s\n", cmd)
 		printHelp()
 		os.Exit(1)
 	}
 
-	fmt.Printf("\n[sys] Finished in %s | Mem: %s\n", time.Since(start), getMemUsage())
+	fmt.Printf("\n[sys] Finished in %s | Mem: %s | GOMAXPROCS=%d\n",
+		time.Since(start), getMemUsage(), runtime.GOMAXPROCS(0))
 }
 
 func printHelp() {
-	fmt.Println("GNC Data Manager")
+	fmt.Println("AggTrade Data Manager (TBV1 SoA, uncompressed)")
 	fmt.Println("Usage:")
 	fmt.Println("  go run . update   -> Download missing days for coins in config.go")
-	fmt.Println("  go run . check    -> Verify integrity and check for gaps")
+	fmt.Println("  go run . check    -> Verify integrity and check for gaps / overlaps")
+	fmt.Println("  go run . help     -> Show this help message")
 }
 
 func getMemUsage() string {
